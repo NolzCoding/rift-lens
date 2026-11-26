@@ -13,7 +13,7 @@ const POWER_OPTIONS: Array<{ value: LiveHelpPower; label: string; hint: string }
   { value: "max", label: "Max", hint: "Deepest reasoning everywhere, slowest" },
 ];
 
-type ProviderName = "codex" | "antigravity" | "gemini";
+type ProviderName = "codex" | "antigravity" | "gemini" | "claude";
 type ProviderStatus = {
   provider: ProviderName;
   source: "setting" | "env" | "default";
@@ -21,9 +21,10 @@ type ProviderStatus = {
 };
 const PROVIDER_OPTIONS: Array<{ value: ProviderName; label: string; name: string }> = [
   { value: "codex", label: "Codex", name: "Codex" }, { value: "antigravity", label: "Antigravity", name: "Antigravity CLI" }, { value: "gemini", label: "Gemini", name: "Gemini CLI" },
+  { value: "claude", label: "Claude", name: "Claude Code" },
 ];
 
-/** Codex (ChatGPT login), Antigravity CLI or Gemini CLI (Google login): saved server-side, so build research follows it too. */
+/** Codex (ChatGPT login), Antigravity CLI or Gemini CLI (Google login), Claude Code (Claude login): saved server-side, so build research follows it too. */
 function ProviderRow() {
   const [status, setStatus] = useState<ProviderStatus | null>(null);
   const [error, setError] = useState("");

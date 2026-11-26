@@ -7,12 +7,12 @@ export const dynamic = "force-dynamic";
 
 const headers = { "Cache-Control": "no-store" };
 
-/** Which AI CLI answers (Codex or Gemini) and whether each one looks signed in. Never runs a model. */
+/** Which AI CLI answers (Codex, Antigravity, Gemini or Claude) and whether each one looks signed in. Never runs a model. */
 export async function GET() {
   return NextResponse.json(await aiStatus(), { headers });
 }
 
-/** `{ provider: "codex" | "antigravity" | "gemini" | null }` — null clears the in-app choice so RIFT_LENS_AI_PROVIDER applies again. */
+/** `{ provider: "codex" | "antigravity" | "gemini" | "claude" | null }` — null clears the in-app choice so RIFT_LENS_AI_PROVIDER applies again. */
 export async function POST(request: Request) {
   let body: { provider?: unknown };
   try { body = await request.json() as { provider?: unknown }; } catch { return NextResponse.json({ error: "Invalid request." }, { status: 400, headers }); }

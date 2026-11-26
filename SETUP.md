@@ -37,7 +37,12 @@ AI adds the HELP ME button, a coach read when you die, and build research for ne
 Google replaced Gemini CLI with Antigravity CLI for personal Google accounts (free and Google AI Pro/Ultra) on
 June 18, 2026, so the **Gemini** option only works with a company Gemini Code Assist license.
 
-**Codex (ChatGPT account):** `npm install -g @openai/codex`, run `codex login`, and keep **AI provider** on **Codex**.
+**Codex (ChatGPT account):** Codex comes with Rift Lens. Sign in once with `npx @openai/codex login` (choose
+*Sign in with ChatGPT*) and keep **AI provider** on **Codex**.
+
+**Claude (Claude account):** the Claude desktop app already includes Claude Code. Pick **Claude** under **AI provider**;
+the first time, its line there shows the exact `auth login` command to run once in PowerShell to sign in with your Claude
+account. Rift Lens never uses an API key for it.
 
 ## Your data
 

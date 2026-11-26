@@ -303,7 +303,7 @@ async function assertChatGptLogin(executable: string, cwd: string, codexHome: st
   }
 }
 
-/** Same review through a Google CLI (Antigravity or Gemini, from the in-app setting or RIFT_LENS_AI_PROVIDER); Codex keeps the path below. */
+/** Same review through another CLI (Antigravity, Gemini or Claude, from the in-app setting or RIFT_LENS_AI_PROVIDER); Codex keeps the path below. */
 async function generateGoogleReview(
   provider: Exclude<AiProvider, "codex">,
   compact: ReturnType<typeof compactAnalysis>,
