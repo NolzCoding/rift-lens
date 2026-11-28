@@ -8,7 +8,7 @@ import { configureItemGroups } from "@/lib/item-groups";
 import { findItem, getItemCatalog, normalizeLiveData, resetGameMemory, type ItemCatalog, type RawLiveData } from "@/lib/live-game";
 import { resolveBuys } from "@/lib/live-help-build";
 import { configureChampionTraits } from "@/lib/champion-traits";
-import { buildCheck, buildCheckLine, metaBuildFor, registerResearchedBuilds } from "@/lib/meta-builds";
+import { buildCheck, buildCheckLine, metaBuildFor, registerResearchedBuilds, type MetaBuild } from "@/lib/meta-builds";
 import type { LiveGameSnapshot, PlayerBrief } from "@/lib/types";
 
 import { caitlynResearched } from "./fixtures/meta";
@@ -18,9 +18,18 @@ configureItemGroups({ network: false });
 // Champion traits from the bundled table only (no disk cache, no CommunityDragon download), so results are reproducible.
 configureChampionTraits({ network: false, disk: false });
 const catalog: ItemCatalog = await getItemCatalog();
+// A jungle top build whose researched start is a jungle companion + Health Potion (the game-start tests).
+const junglerResearched = (version: string): MetaBuild => ({
+  ...caitlynResearched(version), champion: "Warwick", role: "JUNGLE", starting: ["Gustwalker Hatchling", "Health Potion"], cores: [], offMeta: [],
+  slots: [
+    { id: "first", label: "1st item", kind: "core", options: [{ item: "Blade of The Ruined King", pickRate: 60 }] },
+    { id: "boots", label: "Boots", kind: "boots", options: [{ item: "Plated Steelcaps", pickRate: 60 }] },
+    { id: "second", label: "2nd item", kind: "core", options: [{ item: "Sterak's Gage", pickRate: 50 }] },
+  ],
+});
 // The Caitlyn BOTTOM top build these tests follow, registered as research for the current patch (lib/meta-builds.ts no
-// longer holds curated champion data).
-registerResearchedBuilds([caitlynResearched(catalog.version)]);
+// longer holds curated champion data), and the jungle build above.
+registerResearchedBuilds([caitlynResearched(catalog.version), junglerResearched(catalog.version)]);
 const skip = catalog.byId.size < 100 ? "Data Dragon unreachable (fallback catalog)" : false;
 
 const ID = {
@@ -312,4 +321,60 @@ test("item prices follow the game: Swiftplay by its mode or by its own item ids;
   assert.equal((await game("PRACTICETOOL")).game.itemPrices, "normal");
   assert.equal((await game("SOMENEWNAME", [323110])).game.itemPrices, "swiftplay", "a Swiftplay item copy in the game means Swiftplay prices, whatever the mode is called");
   assert.equal((await getItemCatalog({ mode: "CLASSIC", itemPrices: "swiftplay" })).byId.get(3110)?.cost, 2700, "the AI help prices like the live screen");
+});
+
+// Game start for a jungler (Smite, JUNGLE) on the jungle top build above: Summoner's Rift starts with 500g at level 1,
+// Swiftplay with 1400g at level 3. Lane opponent and allies as in raw(); the bot ally plays Caitlyn.
+function junglerStart(mode: string, gold: number, items: It[] = [], time = 3, spell = "Smite") {
+  const level = mode === "SWIFTPLAY" ? 3 : 1;
+  const input = raw(items, gold, time, { level });
+  input.gameData!.gameMode = mode;
+  input.allPlayers = input.allPlayers!.map((p) => p.summonerName === "Me"
+    ? { ...player("Me", "Warwick", "ORDER", "JUNGLE", items, { level }), summonerSpells: { summonerSpellOne: { displayName: spell }, summonerSpellTwo: { displayName: "Flash" } } }
+    : p.summonerName === "A4" ? player("A4", "Caitlyn", "ORDER", "BOTTOM", [], { level }) : p);
+  resetGameMemory();
+  return normalizeLiveData(input, { soldItemIds: () => [] });
+}
+const pet = () => findItem(catalog, "Gustwalker Hatchling")!;
+
+test("game start: a Swiftplay jungler (1400g) is told to buy the researched jungle companion, then pieces of the first item with the rest", { skip }, async () => {
+  const snap = await junglerStart("SWIFTPLAY", 1400);
+  const start = snap.recommendations[0];
+  assert.ok(start?.starting, `no game-start card: ${snap.recommendations.map((rec) => rec.item).join(", ")}`);
+  assert.equal(start.itemId, pet().id);
+  assert.equal(start.starting[0].itemId, pet().id);
+  const first = snap.buildPath.steps.find((step) => step.status === "next")!;
+  const rest = start.starting.slice(1);
+  assert.ok(rest.length > 0, "the gold left after the companion is not spent");
+  for (const entry of rest) assert.ok(tree(first.itemId).has(entry.itemId) || entry.itemId === first.itemId, `${entry.item} is not part of ${first.item}`);
+  assert.equal(start.cost, start.starting.reduce((sum, entry) => sum + entry.cost, 0));
+  assert.ok(start.cost <= 1400 && start.cost > pet().cost, `start costs ${start.cost}g`);
+  assert.ok(!start.starting.some((entry) => entry.item === "Health Potion"), "Swiftplay's start is the companion and the first item, not the 500g lane start");
+
+  // Companion bought: the card is gone and the next card names the same piece the start card did.
+  const after = await junglerStart("SWIFTPLAY", 1400 - pet().cost, [pet().id], 6);
+  assert.ok(!after.recommendations.some((rec) => rec.starting), "start card still shown with the companion owned");
+  assert.equal(after.recommendations[0]?.itemId, first.itemId);
+  assert.equal(after.recommendations[0]?.nextStep?.itemId, rest[0].itemId, "the start card and the next card disagree on the first piece");
+
+  // Something else bought first: the companion is still missing, so it still comes first.
+  const early = await junglerStart("SWIFTPLAY", 1400 - 350, [ID.longSword], 8);
+  assert.equal(early.recommendations[0]?.starting?.[0].itemId, pet().id);
+  // No Smite (a laner on a jungle build) or past the start window: no companion card.
+  assert.ok(!(await junglerStart("SWIFTPLAY", 1400, [], 3, "Ignite")).recommendations.some((rec) => rec.starting), "companion card without Smite");
+  assert.ok(!(await junglerStart("SWIFTPLAY", 1400, [], 120)).recommendations.some((rec) => rec.starting), "companion card after the start window");
+});
+
+test("game start: a Summoner's Rift jungler (500g) gets the researched start, companion + Health Potion; a Swiftplay laner keeps the path's first buy", { skip }, async () => {
+  const snap = await junglerStart("CLASSIC", 500);
+  const start = snap.recommendations[0];
+  assert.deepEqual(start?.starting?.map((entry) => entry.item), ["Gustwalker Hatchling", "Health Potion"]);
+  assert.equal(start?.cost, pet().cost + (findItem(catalog, "Health Potion")?.cost || 0));
+  // Anything in a slot ends Summoner's Rift's start card.
+  assert.ok(!(await junglerStart("CLASSIC", 50, [pet().id], 6)).recommendations.some((rec) => rec.starting));
+  // Swiftplay Caitlyn (no companion in her start): the build path's own first buy, no start card.
+  resetGameMemory();
+  const laner = await normalizeLiveData(raw([], 1400, 3, { level: 3 }), { soldItemIds: () => [] });
+  assert.ok(!laner.recommendations.some((rec) => rec.starting));
+  assert.equal(laner.recommendations[0]?.itemId, laner.buildPath.steps.find((step) => step.status === "next")?.itemId);
 });

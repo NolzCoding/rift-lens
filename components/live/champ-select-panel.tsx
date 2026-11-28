@@ -3,6 +3,7 @@
 import { Ban, Crown, Plus, Swords, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
+import { JunglePlanCard } from "@/components/live/jungle-plan-card";
 import { RoutePicker } from "@/components/live/route-picker";
 import type { ChampSelectView, PoolEntry } from "@/lib/champ-select";
 import type { MetaRole } from "@/lib/meta-builds";
@@ -222,6 +223,7 @@ export function ChampSelectPanel() {
           </header>
           {!view.myLocked && <Suggestions view={view} />}
           {view.routes && <RoutePicker champion={view.routes.champion} options={view.routes.options} chosen={view.routes.chosen} version={view.version} onChanged={poll} />}
+          {view.jungle && <JunglePlanCard champion={view.jungle.champion} mode={view.jungle.mode} team={view.jungle.team} plan={view.jungle.plan} research={view.jungle.research} version={view.version} />}
           <Loadout view={view} />
           {view.note && <p className="cs-note">{view.note}</p>}
           {view.enemies.length > 0 && (

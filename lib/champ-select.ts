@@ -6,6 +6,7 @@ import { championByNumericKey, championEntry, loadChampionIndex, type ChampionIn
 import { championTraits, isTank, type CcKind } from "@/lib/champion-traits";
 import { championBase, loadEnemyStatsData, type EnemyStatsData } from "@/lib/enemy-stats";
 import { lcuJson } from "@/lib/lcu";
+import { ensureJunglePlansLoaded, junglePlanState, requestJunglePlan, storedJunglePlan, type JungleMode, type JunglePlan, type Team } from "@/lib/jungle-plan";
 import { getItemCatalog, routeChampion, routeItem } from "@/lib/live-game";
 import { ensureLoadoutsLoaded, loadoutJobState, requestLoadout, storedLoadout, type StoredLoadout } from "@/lib/loadout-research";
 import { ensureMatchupsLoaded, matchupJobState, requestMatchups, storedMatchups } from "@/lib/matchup-research";
@@ -23,7 +24,10 @@ export type PoolEntry = { champion: string; roles: MetaRole[] };
 type PoolFile = { version: 1; updatedAt: string; champions: PoolEntry[] };
 const poolFile = () => path.join(memoryRoot(), "champion-pool.json");
 
-type Member = { cellId?: number; championId?: number; championPickIntent?: number; assignedPosition?: string };
+/** `team` 1 = blue side (ORDER), 2 = red side (CHAOS); spell ids are Data Dragon summoner keys (11 = Smite). */
+type Member = { cellId?: number; championId?: number; championPickIntent?: number; assignedPosition?: string; team?: number; spell1Id?: number; spell2Id?: number };
+/** Data Dragon's key for Smite (summoner.json SummonerSmite): a player who takes it is the jungler. */
+const SMITE_KEY = 11;
 type Action = { actorCellId?: number; championId?: number; completed?: boolean; isInProgress?: boolean; type?: string };
 type Session = {
   localPlayerCellId?: number;
@@ -61,6 +65,11 @@ export type ChampSelectView = {
    * the one you picked (null: the recommended one is used). Null for a champion with one route.
    */
   routes: { champion: string; options: RankedRoute[]; chosen: string | null } | null;
+  /**
+   * The opening plan when you are the jungler (assigned jungle, or Smite taken): researched per champion and mode
+   * (lib/jungle-plan.ts); `team` says which side of the map each camp is on. Null otherwise.
+   */
+  jungle: { champion: string; mode: JungleMode; team: Team | null; research: ResearchState; plan: JunglePlan | null } | null;
   note: string | null;
   patch: string | null;
   /** Data Dragon version and champion name → Data Dragon id, for champion images. */
@@ -123,7 +132,7 @@ const MOCK_SESSION: Session = {
   localPlayerCellId: 3,
   myTeam: [
     { cellId: 0, championId: 122, assignedPosition: "top" }, { cellId: 1, championPickIntent: 64, assignedPosition: "jungle" },
-    { cellId: 2, championId: 0, assignedPosition: "middle" }, { cellId: 3, championPickIntent: 51, assignedPosition: "bottom" },
+    { cellId: 2, championId: 0, assignedPosition: "middle" }, { cellId: 3, championPickIntent: 51, assignedPosition: "bottom", team: 1 },
     { cellId: 4, championId: 117, assignedPosition: "utility" },
   ],
   theirTeam: [{ cellId: 5, championId: 81 }, { cellId: 6, championId: 412 }, { cellId: 7, championId: 103 }, { cellId: 8 }, { cellId: 9 }],
@@ -136,7 +145,7 @@ const MOCK_FLOW: Gameflow = { gameData: { queue: { id: 420 } } };
 export async function champSelectView(options: { withChampions?: boolean; mock?: boolean; mockChampion?: string | null } = {}): Promise<ChampSelectView> {
   const catalog = await getItemCatalog();
   const index = await loadChampionIndex(catalog.version);
-  await Promise.all([ensureMatchupsLoaded(), ensureLoadoutsLoaded()]);
+  await Promise.all([ensureMatchupsLoaded(), ensureLoadoutsLoaded(), ensureJunglePlansLoaded()]);
   const saved = await readPool();
   const pool = saved?.champions.length ? saved.champions : await poolFromHistory(index);
   const poolSource: ChampSelectView["poolSource"] = saved?.champions.length ? "saved" : pool.length ? "history" : "empty";
@@ -145,11 +154,13 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
   if (!options.mock) {
     for (const entry of pool.slice(0, poolSource === "saved" ? pool.length : 4)) {
       for (const role of entry.roles) { requestMatchups(entry.champion, role, catalog.version); requestLoadout(entry.champion, role, catalog.version); }
+      // Junglers: the opening plan for both ranked and Swiftplay, ready before the pick.
+      if (entry.roles.includes("JUNGLE")) for (const mode of ["ranked", "swiftplay"] as const) requestJunglePlan(entry.champion, mode, catalog.version);
     }
   }
   const base: ChampSelectView = {
     active: false, queue: null, myRole: null, myTurn: false, myChampion: null, myLocked: false, allies: [], enemies: [], laneGuess: [], bans: [],
-    pool, poolSource, suggestions: [], loadout: null, routes: null, note: null, patch: majorMinor(catalog.version) || null, version: catalog.version, imageIds: {},
+    pool, poolSource, suggestions: [], loadout: null, routes: null, jungle: null, note: null, patch: majorMinor(catalog.version) || null, version: catalog.version, imageIds: {},
     ...(options.withChampions ? { champions: [...new Set([...index.values()].map((entry) => entry.name))].sort() } : {}),
   };
   const mockEntry = options.mock && options.mockChampion ? championEntry(index, options.mockChampion) : null;
@@ -246,9 +257,20 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
     const chosen = routeChoice(myChampion);
     routes = { champion: myChampion, options, chosen: chosen && options.some((option) => option.id === chosen) ? chosen : null };
   }
+  // The jungler's opening plan: this mode's, your side of the map.
+  let jungle: ChampSelectView["jungle"] = null;
+  const smite = me?.spell1Id === SMITE_KEY || me?.spell2Id === SMITE_KEY;
+  if (myChampion && (myRole === "JUNGLE" || smite)) {
+    const mode: JungleMode = /swift/i.test(flow?.gameData?.queue?.gameMode || "") || queueId === 480 ? "swiftplay" : "ranked";
+    if (!options.mock) requestJunglePlan(myChampion, mode, catalog.version, true);
+    jungle = {
+      champion: myChampion, mode, team: me?.team === 1 ? "ORDER" : me?.team === 2 ? "CHAOS" : null,
+      research: junglePlanState(myChampion, mode, catalog.version), plan: storedJunglePlan(myChampion, mode),
+    };
+  }
   return withImages({
     ...base, active: true, queue, myRole, myTurn, myChampion, myLocked: Boolean(me?.championId), allies,
-    enemies: shownEnemies, bans, suggestions, loadout, routes, note,
+    enemies: shownEnemies, bans, suggestions, loadout, routes, jungle, note,
     laneGuess: myRole && enemyNames.length ? lanePairs(laneOdds(priors, myRole === "BOTTOM" || myRole === "UTILITY" ? ["BOTTOM", "UTILITY"] : [myRole]))
       .filter((lane) => lane.members.length && lane.chance >= 0.05).slice(0, 3)
       .map((lane) => ({ champions: lane.members.map((at) => enemyNames[at]), chance: Math.round(lane.chance * 100) / 100 })) : [],

@@ -6,6 +6,7 @@ import { Radio, TriangleAlert } from "lucide-react";
 import { AlertLog, AlertToasts, type AlertEntry } from "@/components/live/alerts";
 import { BuildPanel } from "@/components/live/build-panel";
 import { BuyCard } from "@/components/live/buy-card";
+import { JunglePlanCard } from "@/components/live/jungle-plan-card";
 import { AskBox, CoachCard, type AskProps } from "@/components/live/coach-card";
 import { CommandBar, VitalsAndStats } from "@/components/live/command-bar";
 import { DeathView, LastDeathNote } from "@/components/live/death-coach";
@@ -259,6 +260,10 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
                 : <CoachCard verdicts={verdicts} aiLine={coachSays} ask={ask} />}
             </section>
             {view === "plan" && <section className="live-ask-row"><AskBox {...ask} /></section>}
+            {snapshot.junglePlan?.plan && (
+              <JunglePlanCard champion={snapshot.junglePlan.champion} mode={snapshot.junglePlan.mode} team={snapshot.junglePlan.team} plan={snapshot.junglePlan.plan}
+                step={snapshot.junglePlan.step ?? undefined} version={snapshot.dataDragonVersion} />
+            )}
           </>
         )}
       </div>

@@ -346,6 +346,22 @@ footer strong { color: #8d98aa; letter-spacing: .1em; font-size: 11px; }
 .cs-enemies span { display: flex; align-items: center; gap: 5px; font-size: 11px; color: #c7d1df; }
 .cs-enemies i { color: #7d899d; font-style: normal; }
 .cs-lane { margin: 8px 0 0; color: #c7d1df; font-size: 11px; line-height: 1.5; }
+.jungle-plan { display: grid; gap: 8px; padding: 12px; border-radius: 12px; background: rgba(74,222,128,.05); border: 1px solid rgba(74,222,128,.22); margin-top: 10px; }
+.jungle-plan header { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.jungle-plan header b { display: flex; align-items: center; gap: 6px; color: white; font-size: 13px; }
+.jungle-plan header small { color: #7d899d; font-size: 11px; }
+.jungle-plan ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.jp-step { display: grid; grid-template-columns: 118px 1fr; gap: 8px; align-items: center; padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,.03); }
+.jp-step > span { color: #9aa6ba; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.jp-step > div { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: #dbe3ee; font-size: 12px; }
+.jp-step small { color: #9aa6ba; font-size: 11px; }
+.jp-step.is-now { background: rgba(74,222,128,.12); outline: 1px solid rgba(74,222,128,.4); }
+.jp-step.is-now > span { color: #86efac; }
+.jp-camps { margin: 0; font-size: 13px; }
+.jp-camps b { color: white; font-weight: 600; }
+.jp-camps i { color: #86efac; font-style: normal; font-size: 11px; }
+.jp-caveat { margin: 0; color: #e9d78a; font-size: 11px; }
+.jp-tips { margin: 0; padding-left: 16px; color: #9aa6ba; font-size: 11px; display: grid; gap: 2px; }
 .route-picker { display: grid; gap: 8px; padding: 12px; border-radius: 12px; background: rgba(167,139,250,.05); border: 1px solid rgba(167,139,250,.22); margin-top: 10px; }
 .route-picker header { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .route-picker header b { display: flex; align-items: center; gap: 6px; color: white; font-size: 13px; }

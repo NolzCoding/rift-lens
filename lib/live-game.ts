@@ -24,6 +24,7 @@ import { resetBootsSlot, slottedBoots, type BootsItem } from "@/lib/boots-slot";
 import { aliveSampleAt, historyKey, recordSample, type HistorySample } from "@/lib/live-history";
 import { evidencePick, isMetaItem, metaBuildFor, metaOption, metaOriginLabel, metaPatchNote, optionEvidence, roleName, withRoute, type MetaBuild } from "@/lib/meta-builds";
 import { ensureRouteChoicesLoaded, gameRoute, rankRoutes, routeFeatures, type RouteChampion, type RouteItem } from "@/lib/build-routes";
+import { ensureJunglePlansLoaded, planStep, storedJunglePlan } from "@/lib/jungle-plan";
 import {
   championBase, counterLevel, counterSignalFor, enemyThreatProfile, loadEnemyStatsData, parseItemStats, signalHeavy, signalReason, summarizeProfile, THREAT_THRESHOLDS,
   type CounterSignal, type EnemyProfile,
@@ -2574,16 +2575,20 @@ export function routeChampion(champion: string, index: ChampionIndex | null): Ro
 /** Starting items can be bought until about this long into the game (minions arrive after it). */
 const START_WINDOW_SECONDS = 90;
 
+/** A jungle companion (Gustwalker Hatchling…): Data Dragon tags it "Jungle" and it is neither a consumable nor a trinket. */
+const isJunglePet = (item: CatalogItem) => { const tags = item.tags || []; return tags.includes("Jungle") && !tags.includes("Consumable") && !tags.includes("Trinket"); };
+
 /**
  * The game-start buy on Summoner's Rift draft/ranked (500g, nothing owned yet): the top build's researched start
  * (Doran's Bow + Health Potion), not a component of the first item. A Long Sword gives 10 AD for 350g; Doran's Blade
  * gives the same 10 AD plus 80 HP and omnivamp for 450g, stats made for the lane. Swiftplay starts with 1400g at level 3
- * and keeps its own first buy.
+ * and keeps its own first buy (swiftplayStart), except the jungle companion.
  */
 function startingRecommendation(active: LiveGameSnapshot["activePlayer"], catalog: Catalog, plan: BuildPlan, ruleset: Ruleset, time: number): LiveRecommendation | null {
-  if (ruleset !== "sr" || time > START_WINDOW_SECONDS || active.items.some(inSlot) || !plan.meta?.starting?.length) return null;
+  if (!ruleset || time > START_WINDOW_SECONDS || !plan.meta?.starting?.length) return null;
   const items = plan.meta.starting.flatMap((name) => catalogChoice(catalog, [name]) || []);
-  if (!items.length) return null;
+  if (ruleset === "swiftplay") return swiftplayStart(active, catalog, plan, items);
+  if (active.items.some(inSlot) || !items.length) return null;
   const total = items.reduce((sum, item) => sum + item.cost, 0);
   const [first] = items;
   return {
@@ -2592,6 +2597,38 @@ function startingRecommendation(active: LiveGameSnapshot["activePlayer"], catalo
     reason: `Start with ${items.map((item) => item.name).join(" + ")}: the usual ${plan.meta.champion} start on patch ${plan.meta.patch}, laning stats now instead of a component that does little until the item is finished.`,
     trigger: "Game start", usageTip: "", nextStep: null, swapPlan: null,
     starting: items.map((item) => ({ itemId: item.id, item: item.name, cost: item.cost })),
+  };
+}
+
+/**
+ * Swiftplay's game start for a jungler (1400g at level 3): the top build's researched jungle companion, which Smite and
+ * the camps need from the first clear, then the rest of the gold toward the build's first item, the pieces the next card
+ * names once the companion is bought (Scorchclaw Pup + Kindlegem toward Hextech Rocketbelt). Shown until a companion is
+ * owned, even when other items were bought first, and only with Smite (a jungle build served to a laner names one too).
+ * Laners keep the build path's own first buy (B. F. Sword).
+ */
+function swiftplayStart(active: LiveGameSnapshot["activePlayer"], catalog: Catalog, plan: BuildPlan, researched: CatalogItem[]): LiveRecommendation | null {
+  const pet = researched.find(isJunglePet);
+  if (!pet || !active.summonerSpells.some((spell) => /smite/i.test(spell)) || active.items.some((item) => { const owned = catalog.byId.get(item.id); return Boolean(owned && isJunglePet(owned)); })) return null;
+  const asOwned = (item: CatalogItem): LiveItem => ({ id: item.id, name: item.name, count: 1, price: item.cost, description: "" });
+  const buys = [{ itemId: pet.id, item: pet.name, cost: pet.cost }];
+  const target = plan.next[0];
+  let after = { ...active, currentGold: active.currentGold - pet.cost, items: [...active.items, asOwned(pet)] };
+  while (target && buys.length < 4) {
+    const step = purchaseStep(target, after, catalog);
+    const item = step?.affordable && step.cost > 0 ? catalog.byId.get(step.itemId) : undefined;
+    if (!step || !item) break;
+    buys.push({ itemId: item.id, item: item.name, cost: step.cost });
+    after = { ...after, currentGold: after.currentGold - step.cost, items: [...after.items, asOwned(item)] };
+    if (item.id === target.id) break;
+  }
+  const rest = buys.slice(1).map((entry) => entry.item);
+  return {
+    itemId: pet.id, item: pet.name, cost: buys.reduce((sum, entry) => sum + entry.cost, 0), description: pet.description || "",
+    priority: "primary", action: "buy", timing: "first-item",
+    reason: `Buy ${pet.name} first: the usual ${plan.meta!.champion} jungle start on patch ${plan.meta!.patch}; Smite and the camps need it from the first clear.${rest.length && target ? ` The rest of the gold goes on ${rest.join(" + ")} toward ${target.name}.` : ""}`,
+    trigger: "Game start", usageTip: "", nextStep: null, swapPlan: null,
+    starting: buys,
   };
 }
 
@@ -2856,6 +2893,16 @@ export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOpti
   });
   const deathMoment = death?.moment ?? null;
   const patchStatus = buildPatchStatus(catalog, playerBrief, plan.meta);
+  // A jungler's opening plan (stored research only: the live route asks for a missing one, the replay check never does).
+  let junglePlan: LiveGameSnapshot["junglePlan"] = null;
+  if (sr && activePlayer.summonerSpells.some((spell) => /smite/i.test(spell))) {
+    await ensureJunglePlansLoaded();
+    const mode = ruleset === "swiftplay" ? "swiftplay" : "ranked";
+    const stored = storedJunglePlan(activePlayer.champion, mode);
+    const step = stored ? planStep(stored, time, activePlayer.items.map((item) => item.id)) : null;
+    const team = activePlayer.team === "ORDER" || activePlayer.team === "CHAOS" ? activePlayer.team : null;
+    if (step !== "done" && time < 480) junglePlan = { champion: activePlayer.champion, mode, team, plan: stored, step };
+  }
   const buildPath = plan.path;
   const metaStale = plan.meta && !catalog.fallback ? metaPatchNote(plan.meta, catalog.version) : null;
   const sourceNote: Record<LiveBuildPath["source"], string> = {
@@ -2904,6 +2951,7 @@ export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOpti
     ...(enemyProfile ? { enemyProfile: summarizeProfile(enemyProfile) } : {}),
     ...(counterPicks.length ? { counterPicks } : {}),
     ...(buildRoute ? { buildRoute } : {}),
+    ...(junglePlan ? { junglePlan } : {}),
     caveats: [
       `Build source: ${buildPath.label} — from ${sourceNote[buildPath.source]}. The first recommendation is the next step of this path; threat-driven cards are labelled deviations.`,
       "Threat scores and damage profiles are inferred from champion, items, level, CS, and KDA; they are not Riot-measured damage received.",

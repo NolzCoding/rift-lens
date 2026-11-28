@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { ensureResearchLoaded, scheduleChampSelectResearch, scheduleLiveResearch } from "@/lib/build-research";
 import { handleOffline, recordSnapshot, soldItemIdsForGame } from "@/lib/game-recorder";
 import { scheduleItemSetCapture } from "@/lib/item-set-import";
+import { scheduleLiveJunglePlan } from "@/lib/jungle-plan";
 import { normalizeLiveData, type RawLiveData } from "@/lib/live-game";
 import { getPlayerBrief, scheduleMatchHistoryImport } from "@/lib/player-profile";
 import { captureRawSample } from "@/lib/raw-capture";
@@ -24,6 +25,8 @@ export async function GET() {
     scheduleItemSetCapture("live");
     // Fire-and-forget, checked at most every 30s: web-research this champion's build when no current-patch build is known.
     scheduleLiveResearch(snapshot);
+    // A jungler without an opening plan for this mode: researched in the background for the next game.
+    scheduleLiveJunglePlan(snapshot);
     return NextResponse.json(snapshot, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     handleOffline();
