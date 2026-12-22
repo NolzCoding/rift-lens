@@ -5,6 +5,7 @@ import { lockedIn, poolRole, queueKind, readPool, swiftplayRole, takesSmite, wri
 import { championTraits, isTank, type CcKind } from "@/lib/champion-traits";
 import { championBase, loadEnemyStatsData, type EnemyStatsData } from "@/lib/enemy-stats";
 import { lcuJson } from "@/lib/lcu";
+import { requestStolenUlts, stolenUltsView, type StolenUlts } from "@/lib/stolen-ults";
 import { ensureJunglePlansLoaded, junglePlanState, requestJunglePlan, storedJunglePlan, type JungleMode, type JunglePlan, type Team } from "@/lib/jungle-plan";
 import { getItemCatalog, routeChampion, routeItem } from "@/lib/live-game";
 import { ensureLoadoutsLoaded, loadoutJobState, requestLoadout, storedLoadout, type StoredLoadout } from "@/lib/loadout-research";
@@ -70,6 +71,8 @@ export type ChampSelectView = {
    * (lib/jungle-plan.ts); `team` says which side of the map each camp is on. Null otherwise.
    */
   jungle: { champion: string; mode: JungleMode; team: Team | null; research: ResearchState; plan: JunglePlan | null } | null;
+  /** Your champion's ultimate takes an enemy's (lib/stolen-ults.ts): the picked enemies' ultimates, best first. Else null. */
+  stolenUlts: StolenUlts | null;
   note: string | null;
   /** Why no research runs right now (AI provider signed out, usage limit reached), or null. */
   researchIssue: string | null;
@@ -150,7 +153,7 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
   const poolSource: ChampSelectView["poolSource"] = saved?.champions.length ? "saved" : pool.length ? "history" : "empty";
   const base: ChampSelectView = {
     active: false, queue: null, myRole: null, myTurn: false, myChampion: null, myLocked: false, allies: [], enemies: [], laneGuess: [], bans: [],
-    pool, poolSource, suggestions: [], loadout: null, routes: null, jungle: null, note: null, researchIssue: options.mock ? null : researchQueue.paused(), patch: majorMinor(catalog.version) || null, version: catalog.version, imageIds: {},
+    pool, poolSource, suggestions: [], loadout: null, routes: null, jungle: null, stolenUlts: null, note: null, researchIssue: options.mock ? null : researchQueue.paused(), patch: majorMinor(catalog.version) || null, version: catalog.version, imageIds: {},
     ...(options.withChampions ? { champions: [...new Set([...index.values()].map((entry) => entry.name))].sort() } : {}),
   };
   const mockEntry = options.mock && options.mockChampion ? championEntry(index, options.mockChampion) : null;
@@ -279,9 +282,15 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
       research: junglePlanState(myChampion, mode, catalog.version), plan: storedJunglePlan(myChampion, mode),
     };
   }
+  // Enemy ultimates to take. Looked up once the whole enemy team is known, so one AI call covers all five.
+  let stolenUlts: StolenUlts | null = null;
+  if (myChampion && enemyNames.length) {
+    if (wanted && enemyNames.length === 5) await requestStolenUlts(myChampion, enemyNames, catalog.version, index);
+    stolenUlts = await stolenUltsView(myChampion, enemyNames, catalog.version, index).catch(() => null);
+  }
   return withImages({
     ...base, active: true, queue, myRole, myTurn, myChampion, myLocked, allies,
-    enemies: shownEnemies, bans, suggestions, loadout, routes, jungle, note,
+    enemies: shownEnemies, bans, suggestions, loadout, routes, jungle, stolenUlts, note,
     laneGuess: myRole && enemyNames.length ? lanePairs(laneOdds(priors, myRole === "BOTTOM" || myRole === "UTILITY" ? ["BOTTOM", "UTILITY"] : [myRole]))
       .filter((lane) => lane.members.length && lane.chance >= 0.05).slice(0, 3)
       .map((lane) => ({ champions: lane.members.map((at) => enemyNames[at]), chance: Math.round(lane.chance * 100) / 100 })) : [],

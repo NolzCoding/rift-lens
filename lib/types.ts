@@ -1,5 +1,6 @@
 import type { RankedRoute, RouteSource } from "@/lib/build-routes";
 import type { JungleMode, JunglePlan, PlanStep, Team } from "@/lib/jungle-plan";
+import type { StolenUlts } from "@/lib/stolen-ults";
 import type { EnemyProfileSummary, EstimatedStats } from "@/lib/enemy-stats";
 
 export type SpellInputs = { Q: number; W: number; E: number; R: number };
@@ -527,6 +528,8 @@ export type LiveGameSnapshot = {
    * first 8 minutes): the plan for this mode when researched, the player's team (camp sides) and the current step.
    */
   junglePlan?: { champion: string; mode: JungleMode; team: Team | null; plan: JunglePlan | null; step: PlanStep | null } | null;
+  /** Only for a champion whose ultimate takes an enemy's (lib/stolen-ults.ts): the enemies' ultimates, best to take first. */
+  stolenUlts?: StolenUlts | null;
   /** Item-data health: which Data Dragon patch is in use and whether saved/imported builds still resolve. */
   patchStatus?: { version: string; fallback: boolean; unknownBuildItems: string[]; note: string | null };
   caveats: string[];

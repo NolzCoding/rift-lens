@@ -23,6 +23,7 @@ import { NowRow } from "@/components/live/now-row";
 import { PlanCard } from "@/components/live/plan-view";
 import { SettingsMenu } from "@/components/live/settings-menu";
 import type { Connection } from "@/components/live/shared";
+import { StealUlts } from "@/components/live/steal-ults";
 import { ThreatGrid } from "@/components/live/threat-grid";
 import { LiveTopBar } from "@/components/live/top-bar";
 import { useAiRead } from "@/components/live/use-ai-read";
@@ -245,12 +246,18 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
   const coachSays = review ? review.nextFiveMinutes[0] || review.fightPlan[0] || null : null;
   const recentAlerts: RecentAlert[] = alertLog.map(({ alert, gameTime }) => ({ kind: alert.kind, priority: alert.priority, text: alert.text, call: alert.call, gameTime }));
 
+  const stealUlts = snapshot.stolenUlts && (
+    <StealUlts key={view} view={snapshot.stolenUlts} version={snapshot.dataDragonVersion} dead={snapshot.enemies.filter((enemy) => enemy.isDead).map((enemy) => enemy.champion)}
+      startOpen={view !== "alive"} notReady={snapshot.activePlayer.abilityLevels.R === 0} />
+  );
+
   return (
     <div className={`live-dashboard live-view-${view}`}>
       <LiveTopBar snapshot={snapshot} receivedAt={receivedAt} connection={connection} mock={mock} right={<SettingsMenu settings={settings} onChange={updateSettings} />} />
 
       <div className="live-main">
         {view === "dead" && moment ? (
+          <>
           <DeathView
             snapshot={snapshot}
             moment={moment}
@@ -261,18 +268,22 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
             onRequest={() => requestDeathRead(snapshot)}
             ask={<AskBox {...ask} />}
           />
+          {stealUlts}
+          </>
         ) : view === "over" ? (
           <GameOverView snapshot={snapshot} verdicts={verdicts} />
         ) : (
           <>
             <NowRow snapshot={snapshot} receivedAt={receivedAt} mock={Boolean(mock)} alerts={recentAlerts} aiSummary={aiSummary} />
             {snapshot.junglePlan?.plan && <JungleStepBar team={snapshot.junglePlan.team} plan={snapshot.junglePlan.plan} step={snapshot.junglePlan.step} version={snapshot.dataDragonVersion} />}
+            {view === "alive" && stealUlts}
             <section className="live-cards">
               <BuyCard snapshot={snapshot} ai={aiLive} onEditBuild={openBuildEditor} />
               {view === "plan"
                 ? <PlanCard snapshot={snapshot} slot={planSlot} autoNote={mockNote || (settings.autoGamePlan ? null : "Auto game plan is off.")} onRequest={() => requestPlan(snapshot)} />
                 : <CoachCard verdicts={verdicts} aiLine={coachSays} ask={ask} />}
             </section>
+            {view === "plan" && stealUlts}
             {view === "plan" && <section className="live-ask-row"><AskBox {...ask} /></section>}
           </>
         )}

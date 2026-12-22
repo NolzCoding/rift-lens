@@ -381,6 +381,34 @@ footer strong { color: #8d98aa; letter-spacing: .1em; font-size: 11px; }
 .jp-camps i { color: #86efac; font-style: normal; font-size: 11px; }
 .jp-caveat { margin: 0; color: #e9d78a; font-size: 11px; }
 .jp-tips { margin: 0; padding-left: 16px; color: #9aa6ba; font-size: 11px; display: grid; gap: 2px; }
+.steal-ults { display: grid; gap: 8px; padding: 10px 12px; border-radius: 12px; background: rgba(103,232,249,.05); border: 1px solid rgba(103,232,249,.22); min-width: 0; }
+.steal-ults header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.steal-ults header b { display: flex; align-items: center; gap: 6px; color: white; font-size: 13px; }
+.steal-ults header small { color: #7d899d; font-size: 11px; }
+.su-rest { display: flex; gap: 6px; }
+.su-toggle { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; background: none; border: 0; color: #67e8f9; font-size: 12px; padding: 4px; }
+.su-toggle .is-open { transform: rotate(180deg); }
+.steal-ults ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.su-row { display: flex; gap: 10px; align-items: center; padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,.03); }
+.su-row > div { min-width: 0; display: grid; gap: 2px; }
+.su-row p { margin: 0; color: #dbe3ee; font-size: 12px; line-height: 1.4; }
+.su-row p b { color: white; font-size: 14px; margin-right: 4px; }
+.su-row p span { color: #9aa6ba; font-size: 11px; }
+.su-row em { margin-left: 8px; padding: 1px 8px; border-radius: 999px; background: rgba(255,255,255,.08); color: #9aa6ba; font-size: 11px; font-style: normal; }
+.su-row .su-great { background: rgba(74,222,128,.16); color: #86efac; }
+.su-row .su-good { background: rgba(103,232,249,.14); color: #67e8f9; }
+.su-row .su-use { color: #9aa6ba; }
+.su-row.is-best { background: rgba(103,232,249,.09); outline: 1px solid rgba(103,232,249,.35); }
+.su-row.is-best p b { font-size: 17px; }
+.su-row.is-best .su-does { font-size: 15px; color: #eef6fb; }
+.su-row.is-best .su-use { font-size: 13px; color: #a5e9f5; }
+/* In a fight: the best one and the others' portraits on one row ("Best to steal" is the title). */
+.steal-ults.is-slim { grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: 6px; }
+.steal-ults.is-slim header { order: 1; padding-right: 6px; max-width: 330px; }
+.steal-ults.is-slim header b { display: none; }
+@media (max-width: 700px) { .steal-ults.is-slim { grid-template-columns: 1fr; } }
+.su-portrait { border-radius: 8px; flex: none; display: block; }
+.su-portrait.is-dead { filter: grayscale(1); opacity: .45; }
 .route-picker { display: grid; gap: 8px; padding: 12px; border-radius: 12px; background: rgba(167,139,250,.05); border: 1px solid rgba(167,139,250,.22); margin-top: 10px; }
 .route-picker header { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .route-picker header b { display: flex; align-items: center; gap: 6px; color: white; font-size: 13px; }

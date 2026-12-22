@@ -25,6 +25,7 @@ import { aliveSampleAt, historyKey, recordSample, type HistorySample } from "@/l
 import { evidencePick, isMetaItem, metaBuildFor, metaOption, metaOriginLabel, metaPatchNote, optionEvidence, roleName, withRoute, type MetaBuild, type MetaOption } from "@/lib/meta-builds";
 import { ensureRouteChoicesLoaded, gameRoute, rankRoutes, routeFeatures, type RouteChampion, type RouteItem } from "@/lib/build-routes";
 import { ensureJunglePlansLoaded, planStep, storedJunglePlan } from "@/lib/jungle-plan";
+import { stolenUltsView } from "@/lib/stolen-ults";
 import {
   championBase, counterLevel, counterSignalFor, enemyThreatProfile, loadEnemyStatsData, parseItemStats, signalHeavy, signalReason, summarizeProfile, THREAT_THRESHOLDS,
   type CounterSignal, type EnemyProfile,
@@ -555,7 +556,7 @@ export function catalogFor(catalog: Catalog, ruleset: Ruleset): Catalog {
   return priced;
 }
 
-async function loadChampionContext(version: string, champion: string, index: ChampionIndex): Promise<LiveGameSnapshot["championContext"]> {
+export async function loadChampionContext(version: string, champion: string, index: ChampionIndex): Promise<LiveGameSnapshot["championContext"]> {
   const championId = championEntry(index, champion)?.id;
   // Don't cache a miss caused by an unavailable champion list; a later poll can retry.
   if (!championId) return { source: "fallback", patch: version, passive: { name: "Passive", description: "" }, abilities: [], allyTips: [] };
@@ -584,6 +585,9 @@ async function loadChampionContext(version: string, champion: string, index: Cha
           allyTips: (detail.allytips || []).slice(0, 4).map((tip) => cleanText(tip).slice(0, 320)),
         };
       } catch {
+        // Asked again in two minutes, not on every poll.
+        const retry = setTimeout(() => championContextPromises.delete(cacheKey), 120_000);
+        (retry as { unref?: () => void }).unref?.();
         return { source: "fallback" as const, patch: version, passive: { name: "Passive", description: "" }, abilities: [], allyTips: [] };
       }
     })();
@@ -3100,6 +3104,12 @@ export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOpti
     const team = activePlayer.team === "ORDER" || activePlayer.team === "CHAOS" ? activePlayer.team : null;
     if (step !== "done" && time < 480) junglePlan = { champion: activePlayer.champion, mode, team, plan: stored, step };
   }
+  // A champion whose ultimate takes an enemy's: what each one does for it, best first (stored answers only, as above). The
+  // first poll loads the enemies' ability texts; it does not wait long for them, the next poll has them.
+  const stolenUlts = catalog.fallback ? null : await Promise.race([
+    stolenUltsView(activePlayer.champion, enemies.map((enemy) => enemy.champion), catalog.version, index).catch(() => null),
+    new Promise<null>((resolve) => { const timer = setTimeout(() => resolve(null), 1500); (timer as { unref?: () => void }).unref?.(); }),
+  ]);
   const buildPath = plan.path;
   const metaStale = plan.meta && !catalog.fallback ? metaPatchNote(plan.meta, catalog.version) : null;
   const sourceNote: Record<LiveBuildPath["source"], string> = {
@@ -3149,6 +3159,7 @@ export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOpti
     ...(counterPicks.length ? { counterPicks } : {}),
     ...(buildRoute ? { buildRoute } : {}),
     ...(junglePlan ? { junglePlan } : {}),
+    ...(stolenUlts ? { stolenUlts } : {}),
     caveats: [
       `Build source: ${buildPath.label} — from ${sourceNote[buildPath.source]}. The first recommendation is the next step of this path; threat-driven cards are labelled deviations.`,
       "Threat scores and damage profiles are inferred from champion, items, level, CS, and KDA; they are not Riot-measured damage received.",

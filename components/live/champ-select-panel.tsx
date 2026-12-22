@@ -4,6 +4,7 @@ import { Ban, Crown, Plus, Swords, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import { JunglePlanCard } from "@/components/live/jungle-plan-card";
+import { StealUlts } from "@/components/live/steal-ults";
 import { RoutePicker } from "@/components/live/route-picker";
 import type { ChampSelectView, PoolEntry } from "@/lib/champ-select";
 import type { MetaRole } from "@/lib/meta-builds";
@@ -251,11 +252,12 @@ export function ChampSelectPanel() {
             <div className="cs-bans"><Ban size={12} /> {view.bans.map((name) => <ChampionImage key={name} view={view} name={name} size={20} />)}</div>
           )}
           </div>
-          {(view.routes || view.jungle || (view.loadout && !view.myLocked)) && (
+          {(view.routes || view.jungle || view.stolenUlts || (view.loadout && !view.myLocked)) && (
             <div>
               {view.routes && <RoutePicker champion={view.routes.champion} options={view.routes.options} chosen={view.routes.chosen} version={view.version} onChanged={poll} />}
               {!view.myLocked && <Loadout view={view} />}
               {view.jungle && <JunglePlanCard champion={view.jungle.champion} mode={view.jungle.mode} team={view.jungle.team} plan={view.jungle.plan} research={view.jungle.research} version={view.version} />}
+              {view.stolenUlts && <StealUlts view={view.stolenUlts} version={view.version} startOpen />}
             </div>
           )}
           </div>

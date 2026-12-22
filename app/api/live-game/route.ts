@@ -6,6 +6,8 @@ import { scheduleItemSetCapture } from "@/lib/item-set-import";
 import { scheduleLiveJunglePlan } from "@/lib/jungle-plan";
 import { refuseForeign } from "@/lib/local-request";
 import { normalizeLiveData, type RawLiveData } from "@/lib/live-game";
+import { loadChampionIndex } from "@/lib/champion-data";
+import { scheduleLiveStolenUlts } from "@/lib/stolen-ults";
 import { getPlayerBrief, scheduleMatchHistoryImport } from "@/lib/player-profile";
 import { captureRawSample } from "@/lib/raw-capture";
 import { replayApi } from "@/lib/replay-api";
@@ -30,6 +32,8 @@ export async function GET(request: Request) {
     scheduleLiveResearch(snapshot);
     // A jungler without an opening plan for this mode: researched in the background for the next game.
     scheduleLiveJunglePlan(snapshot);
+    // A champion that takes enemy ultimates: the ones never judged for it are looked up now, for this game.
+    scheduleLiveStolenUlts(snapshot, loadChampionIndex(snapshot.dataDragonVersion));
     return NextResponse.json(snapshot, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     handleOffline();

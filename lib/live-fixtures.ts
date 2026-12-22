@@ -1,8 +1,8 @@
-// Dev-only snapshots for /live?mock=pregame|jungle|mid|dead|over. Not used by the live poller.
+// Dev-only snapshots for /live?mock=pregame|jungle|steal|mid|dead|over. Not used by the live poller.
 import type { EnemyProfileSummary, EstimatedStats } from "@/lib/enemy-stats";
 import type { LiveBuildPath, LiveGameSnapshot, LiveHelpEnvelope, LiveItem, LivePlayer, LiveRecommendation, PlayerBrief } from "@/lib/types";
 
-export const LIVE_FIXTURE_NAMES = ["pregame", "jungle", "mid", "dead", "over"] as const;
+export const LIVE_FIXTURE_NAMES = ["pregame", "jungle", "steal", "mid", "dead", "over"] as const;
 export type LiveFixtureName = (typeof LIVE_FIXTURE_NAMES)[number];
 
 export function isLiveFixtureName(value: unknown): value is LiveFixtureName {
@@ -210,6 +210,25 @@ function jungle(): LiveGameSnapshot {
   };
 }
 
+/** A champion that takes enemy ultimates, 8 minutes in: four judged, one not yet. */
+function steal(): LiveGameSnapshot {
+  const snap = base(480);
+  return {
+    ...snap, activePlayer: { ...snap.activePlayer, champion: "Sylas", roles: ["Mage", "Assassin"] },
+    enemies: snap.enemies.map((entry) => entry.champion === "Lee Sin" ? { ...entry, isDead: true, respawnTimer: 12 } : entry),
+    stolenUlts: {
+      champion: "Sylas", ability: "Hijack", research: "researching",
+      ults: [
+        { champion: "Ornn", image: "Ornn", name: "Call of the Forge God", does: "Calls a huge ram that runs through the enemy team and knocks everyone up.", use: "Start a teamfight from far away, then recast it to send the ram back.", score: 9 },
+        { champion: "Lee Sin", image: "LeeSin", name: "Dragon's Rage", does: "Kicks one enemy back and knocks up anyone they fly into.", use: "Kick a carry into your team, or a diver away from you.", score: 7 },
+        { champion: "Thresh", image: "Thresh", name: "The Box", does: "Puts walls around you that slow and hurt enemies who cross them.", use: "Cast it when you are in the middle of their team.", score: 6 },
+        { champion: "Zed", image: "Zed", name: "Death Mark", does: "Dash onto one enemy; part of the damage you deal hits them again.", use: "Go onto a squishy target right before your full combo.", score: 5 },
+        { champion: "Jinx", image: "Jinx", name: "Super Mega Death Rocket!", does: "Jinx fires a super rocket across the map that gains damage as it travels.", use: null, score: null },
+      ],
+    },
+  };
+}
+
 /** Caitlyn bot on an imported Mobalytics build: Noonquiver + boots owned, Hexoptics C44 next. */
 function caitlyn(time: number): LiveGameSnapshot {
   const snap = base(time);
@@ -302,7 +321,7 @@ function dead(): LiveGameSnapshot {
 }
 
 export function getLiveFixture(name: LiveFixtureName): LiveGameSnapshot {
-  return name === "pregame" ? pregame() : name === "jungle" ? jungle() : name === "dead" ? dead() : name === "over" ? over() : caitlyn(520);
+  return name === "pregame" ? pregame() : name === "jungle" ? jungle() : name === "steal" ? steal() : name === "dead" ? dead() : name === "over" ? over() : caitlyn(520);
 }
 
 /** Previous poll for a fixture, so mock mode can show diff-based alerts (level-ups, completed items). */
