@@ -154,12 +154,13 @@ export function gameRoute(gameId: string, champion: string, entry: MetaBuild, ra
   const ids = buildRoutes(entry).map((route) => route.id);
   const committed = committedRoute(entry, ownedCompleted);
   if (committed) return { route: committed, source: "items" };
-  const chosen = routeChoice(champion, now);
-  if (chosen && ids.includes(chosen)) return { route: chosen, source: "choice" };
   const key = `${gameId}:${championKey(champion)}`;
   const latched = state.latched.get(key);
-  if (latched && ids.includes(latched.route)) return latched;
-  const pick = { route: ranked[0]?.id || "main", source: "recommended" as const };
+  // A choice runs out after CHOICE_HOURS, but not in the middle of a game that started with it.
+  const chosen = routeChoice(champion, now);
+  const kept = chosen && ids.includes(chosen) ? { route: chosen, source: "choice" as const } : latched && ids.includes(latched.route) ? latched : null;
+  if (kept && kept === latched) return kept;
+  const pick = kept || { route: ranked[0]?.id || "main", source: "recommended" as const };
   state.latched.set(key, pick);
   while (state.latched.size > 8) state.latched.delete(state.latched.keys().next().value!);
   return pick;

@@ -69,7 +69,7 @@ function profile(levels: Partial<Record<(typeof SIGNALS)[number], ThreatLevel>> 
   };
 }
 const me = (items: number[] = []) => ({ champion: "Yone", items: items.map((id) => ({ id, name: catalog.byId.get(id)!.name, count: 1, price: 0 })) }) as unknown as LiveGameSnapshot["activePlayer"];
-const resolve = (context: MetaContext, items: number[] = []) => resolveMetaSlots(context, me(items), catalog, null, new Set(), new Set());
+const resolve = (context: MetaContext, items: number[] = [], underway: Parameters<typeof resolveMetaSlots>[6] = null) => resolveMetaSlots(context, me(items), catalog, null, new Set(), new Set(), underway);
 const names = (result: ReturnType<typeof resolve>) => result.items.map((item) => item.name);
 
 test("evidence: Yone top 16.20 slot 1 lists Blade of The Ruined King first, but Shieldbow's core wins more (60.0% over 7,820 games vs 58.5%)", () => {
@@ -188,4 +188,41 @@ test("HP 'some' is context only (no %-health push), heavy acts — in the engine
   assert.ok(heavy.some((line) => line.startsWith("HP heavy (act: may reorder the build)")), heavy.join("\n"));
   const burst = profilePromptLines(profile({ burstThreat: "some" }));
   assert.ok(burst.some((line) => line.startsWith("burst some (watch:")), burst.join("\n"));
+});
+
+/** Slot 2 and 3 share an option, as real research does; the burst counter sits in slot 2. */
+const SHARED: MetaBuild = {
+  ...TOP.build, cores: [], offMeta: [],
+  slots: [
+    { id: "slot1", label: "1st item", kind: "core", options: [{ item: "Infinity Edge" }] },
+    { id: "slot2", label: "2nd item", kind: "flex", options: [{ item: "Bloodthirster" }, { item: "Guardian Angel", when: "situational", condition: "vs burst" }] },
+    { id: "slot3", label: "3rd item", kind: "flex", options: [{ item: "Blade of The Ruined King" }, { item: "Bloodthirster" }] },
+  ],
+};
+
+test("held components: pieces the build already uses, or a lone small one, never switch a slot", () => {
+  const calm = { entry: OPENER, profile: profile({ armorStack: "some" }), critScaling: true };
+  // A Vampiric Scepter is a piece of the Shieldbow the build already names; a Recurve Bow (700g) is no commitment.
+  for (const held of [[1053], [1043], [1036, 1018]]) assert.deepEqual(names(resolve(calm, held)), names(resolve(calm)), held.join());
+});
+
+test("owned items stay in the slots the build gave them: buying the next step moves nothing", () => {
+  const context = { entry: SHARED, profile: profile({ armorStack: "some" }) };
+  assert.deepEqual(names(resolve(context)), ["Infinity Edge", "Bloodthirster", "Blade of The Ruined King"]);
+  assert.deepEqual(names(resolve(context, [3031, 3153])), ["Infinity Edge", "Bloodthirster", "Blade of The Ruined King"]);
+});
+
+test("a step under way is finished before a threat that turned heavy since replaces it", () => {
+  const heavy = { entry: SHARED, profile: profile({ armorStack: "some", burstThreat: "heavy" }) };
+  const slotItems = new Map([["slot1", 3031], ["slot2", 3072], ["slot3", 3153]]);
+  assert.ok(names(resolve(heavy, [3031])).includes("Guardian Angel"));
+  assert.ok(names(resolve(heavy, [3031], { id: 3072, slotItems })).includes("Bloodthirster"));
+});
+
+test("an item that heals its owner is no anti-heal, whatever its condition says ('for sustain')", () => {
+  const entry: MetaBuild = { ...OPENER, slots: [OPENER.slots[1], { id: "slot2", label: "2nd item", kind: "flex", options: [{ item: "Death's Dance" }, { item: "Bloodthirster", when: "situational", condition: "for more sustain" }] }] };
+  const drain: MetaBuild = { ...entry, slots: [entry.slots[0], { ...entry.slots[1], options: [{ item: "Death's Dance" }, { item: "Wit's End", when: "situational", condition: "for sustain" }] }] };
+  const result = resolve({ entry: drain, profile: profile({ healing: "heavy", armorStack: "some" }) });
+  assert.deepEqual(names(result), ["Infinity Edge", "Death's Dance"]);
+  assert.equal(result.counters.size, 0);
 });

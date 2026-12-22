@@ -1,8 +1,7 @@
-import path from "node:path";
-
 import { ensureResearchLoaded, mainRoleFor } from "@/lib/build-research";
 import { ensureRouteChoicesLoaded, rankRoutes, routeChoice, routeFeatures, type RankedRoute } from "@/lib/build-routes";
 import { championByNumericKey, championEntry, loadChampionIndex, type ChampionIndex } from "@/lib/champion-data";
+import { lockedIn, poolRole, queueKind, readPool, swiftplayRole, takesSmite, writePool, type Gameflow, type Lobby, type PoolEntry } from "@/lib/champion-pool";
 import { championTraits, isTank, type CcKind } from "@/lib/champion-traits";
 import { championBase, loadEnemyStatsData, type EnemyStatsData } from "@/lib/enemy-stats";
 import { lcuJson } from "@/lib/lcu";
@@ -10,24 +9,21 @@ import { ensureJunglePlansLoaded, junglePlanState, requestJunglePlan, storedJung
 import { getItemCatalog, routeChampion, routeItem } from "@/lib/live-game";
 import { ensureLoadoutsLoaded, loadoutJobState, requestLoadout, storedLoadout, type StoredLoadout } from "@/lib/loadout-research";
 import { ensureMatchupsLoaded, matchupJobState, requestMatchups, storedMatchups } from "@/lib/matchup-research";
-import { championKey, memoryRoot, readJson, writeJsonAtomic } from "@/lib/memory-store";
+import { championKey } from "@/lib/memory-store";
 import { isMetaRole, majorMinor, metaBuildFor, type MetaRole } from "@/lib/meta-builds";
 import { rankPicks, type LaneKit, type PickAlly, type PickCandidate, type PickSuggestion } from "@/lib/pick-advisor";
 import { getPlayerBrief, getProfile } from "@/lib/player-profile";
+import { researchQueue, type ResearchState } from "@/lib/research-queue";
 import { guessTeamRoles, laneOdds, lanePairs, likeliestRole, loadRoleRates, roleOdds, ROLES } from "@/lib/role-rates";
 
 // Champ select pick helper: the player's champion pool, the League client's live champ select (/lol-champ-select/v1/session:
 // own assigned role, both teams' locked picks, bans; Riot hides enemy roles, so lib/role-rates.ts guesses them), and the
 // pool ranked for the player's role by lib/pick-advisor.ts. Read-only: it never hovers, bans or locks anything.
 
-export type PoolEntry = { champion: string; roles: MetaRole[] };
-type PoolFile = { version: 1; updatedAt: string; champions: PoolEntry[] };
-const poolFile = () => path.join(memoryRoot(), "champion-pool.json");
+export { readPool, type PoolEntry, type ResearchState };
 
 /** `team` 1 = blue side (ORDER), 2 = red side (CHAOS); spell ids are Data Dragon summoner keys (11 = Smite). */
 type Member = { cellId?: number; championId?: number; championPickIntent?: number; assignedPosition?: string; team?: number; spell1Id?: number; spell2Id?: number };
-/** Data Dragon's key for Smite (summoner.json SummonerSmite): a player who takes it is the jungler. */
-const SMITE_KEY = 11;
 type Action = { actorCellId?: number; championId?: number; completed?: boolean; isInProgress?: boolean; type?: string };
 type Session = {
   localPlayerCellId?: number;
@@ -37,9 +33,13 @@ type Session = {
   bans?: { myTeamBans?: number[]; theirTeamBans?: number[] };
   timer?: { phase?: string };
 };
-type Gameflow = { phase?: string; gameData?: { queue?: { id?: number; gameMode?: string; description?: string } } };
+/**
+ * How long a champion outside the pool has to stay hovered before it is researched: the panel polls every 3s, and flicking
+ * through champions would otherwise start an AI call for each one.
+ */
+const HOVER_MS = 6_000;
+const hovered: { champion: string | null; since: number } = ((globalThis as { __riftLensHoverV1?: { champion: string | null; since: number } }).__riftLensHoverV1 ??= { champion: null, since: 0 });
 
-export type ResearchState = "fresh" | "stale" | "missing" | "researching" | "queued" | "failed";
 export type ChampSelectView = {
   active: boolean;
   queue: { id: number | null; label: string; draft: boolean } | null;
@@ -71,6 +71,8 @@ export type ChampSelectView = {
    */
   jungle: { champion: string; mode: JungleMode; team: Team | null; research: ResearchState; plan: JunglePlan | null } | null;
   note: string | null;
+  /** Why no research runs right now (AI provider signed out, usage limit reached), or null. */
+  researchIssue: string | null;
   patch: string | null;
   /** Data Dragon version and champion name → Data Dragon id, for champion images. */
   version: string;
@@ -82,15 +84,11 @@ export type ChampSelectView = {
 // The pool
 // ---------------------------------------------------------------------------
 
-export async function readPool(): Promise<PoolFile | null> {
-  const stored = await readJson<PoolFile>(poolFile());
-  return stored?.version === 1 && Array.isArray(stored.champions) ? stored : null;
-}
-
 /** Canonical names, standard roles, no duplicates; at most 12 champions. Throws on an unknown champion. */
 export async function savePool(input: unknown): Promise<PoolEntry[]> {
   const catalog = await getItemCatalog();
   const index = await loadChampionIndex(catalog.version);
+  if (!index.size) throw new Error("Riot's champion list is unavailable right now; try again shortly.");
   const rows = Array.isArray(input) ? input : [];
   const pool: PoolEntry[] = [];
   for (const row of rows.slice(0, 12)) {
@@ -100,8 +98,9 @@ export async function savePool(input: unknown): Promise<PoolEntry[]> {
     if (!roles.length || pool.some((existing) => existing.champion === entry.name)) continue;
     pool.push({ champion: entry.name, roles });
   }
-  await writeJsonAtomic(poolFile(), { version: 1, updatedAt: new Date().toISOString(), champions: pool } satisfies PoolFile);
-  for (const entry of pool) for (const role of entry.roles) requestMatchups(entry.champion, role, catalog.version);
+  await writePool(pool);
+  // Champions taken out of the pool are no longer researched; the view that follows asks for the ones in it.
+  researchQueue.dropAhead();
   return pool;
 }
 
@@ -145,22 +144,13 @@ const MOCK_FLOW: Gameflow = { gameData: { queue: { id: 420 } } };
 export async function champSelectView(options: { withChampions?: boolean; mock?: boolean; mockChampion?: string | null } = {}): Promise<ChampSelectView> {
   const catalog = await getItemCatalog();
   const index = await loadChampionIndex(catalog.version);
-  await Promise.all([ensureMatchupsLoaded(), ensureLoadoutsLoaded(), ensureJunglePlansLoaded()]);
+  await Promise.all([ensureMatchupsLoaded(), ensureLoadoutsLoaded(), ensureJunglePlansLoaded(), ensureResearchLoaded(), loadRoleRates()]);
   const saved = await readPool();
   const pool = saved?.champions.length ? saved.champions : await poolFromHistory(index);
   const poolSource: ChampSelectView["poolSource"] = saved?.champions.length ? "saved" : pool.length ? "history" : "empty";
-  // Research ahead of time (once per patch, one at a time; requestMatchups returns at once): a champ select is shorter
-  // than a few researches, so data started there arrived after the pick. A guessed pool: its 4 most played only.
-  if (!options.mock) {
-    for (const entry of pool.slice(0, poolSource === "saved" ? pool.length : 4)) {
-      for (const role of entry.roles) { requestMatchups(entry.champion, role, catalog.version); requestLoadout(entry.champion, role, catalog.version); }
-      // Junglers: the opening plan for both ranked and Swiftplay, ready before the pick.
-      if (entry.roles.includes("JUNGLE")) for (const mode of ["ranked", "swiftplay"] as const) requestJunglePlan(entry.champion, mode, catalog.version);
-    }
-  }
   const base: ChampSelectView = {
     active: false, queue: null, myRole: null, myTurn: false, myChampion: null, myLocked: false, allies: [], enemies: [], laneGuess: [], bans: [],
-    pool, poolSource, suggestions: [], loadout: null, routes: null, jungle: null, note: null, patch: majorMinor(catalog.version) || null, version: catalog.version, imageIds: {},
+    pool, poolSource, suggestions: [], loadout: null, routes: null, jungle: null, note: null, researchIssue: options.mock ? null : researchQueue.paused(), patch: majorMinor(catalog.version) || null, version: catalog.version, imageIds: {},
     ...(options.withChampions ? { champions: [...new Set([...index.values()].map((entry) => entry.name))].sort() } : {}),
   };
   const mockEntry = options.mock && options.mockChampion ? championEntry(index, options.mockChampion) : null;
@@ -170,9 +160,25 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
       ? { ...member, championPickIntent: Number(mockEntry.key), assignedPosition: mainRoleFor(mockEntry.name, mockEntry).toLowerCase() }
       : member.assignedPosition === mainRoleFor(mockEntry.name, mockEntry).toLowerCase() ? { ...member, assignedPosition: "bottom" } : member),
   } : MOCK_SESSION;
-  const [session, flow] = options.mock ? [mockSession, MOCK_FLOW]
+  const [session, flow]: [Session | null, Gameflow | null] = options.mock ? [mockSession, MOCK_FLOW]
     : await Promise.all([lcuJson<Session>("/lol-champ-select/v1/session", 1500), lcuJson<Gameflow>("/lol-gameflow/v1/session", 1500)]);
-  if (!session?.myTeam?.length) return withImages(base, index);
+  const { rift, swiftplay } = queueKind(flow);
+  if (!session?.myTeam?.length) {
+    // Research ahead of time (once per patch; lib/research-queue.ts runs a few at a time and lets a champ select go first):
+    // a champ select is shorter than a few researches, so data started there arrived after the pick. A guessed pool: its
+    // 4 most played only.
+    if (!options.mock) for (const entry of pool.slice(0, poolSource === "saved" ? pool.length : 4)) {
+      for (const role of entry.roles) { requestMatchups(entry.champion, role, catalog.version); requestLoadout(entry.champion, role, catalog.version); }
+      // Junglers: the opening plan for both ranked and Swiftplay, ready before the pick.
+      if (entry.roles.includes("JUNGLE")) for (const mode of ["ranked", "swiftplay"] as const) requestJunglePlan(entry.champion, mode, catalog.version);
+    }
+    return withImages(base, index);
+  }
+  // ARAM, Arena…: no roles to pick for and no Summoner's Rift research to start.
+  if (rift === false) return withImages(base, index);
+  // A made-up champ select, or one whose queue the client did not name yet, never starts research.
+  const research = !options.mock && rift === true;
+  if (!options.mock) researchQueue.saw("champSelect");
 
   const name = (id: number | undefined) => (id && id > 0 ? championByNumericKey(index, id)?.name : null) || null;
   const me = session.myTeam.find((member) => member.cellId === session.localPlayerCellId) || null;
@@ -189,8 +195,9 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
 
   const allies = session.myTeam.filter((member) => member !== me).map((member) => {
     const role = (member.assignedPosition || "").toUpperCase();
-    return { champion: name(member.championId) || name(member.championPickIntent), role: isMetaRole(role) ? role : null, locked: Boolean(member.championId) };
+    return { champion: name(member.championId) || name(member.championPickIntent), role: isMetaRole(role) ? role : null, locked: lockedIn(member, actions) };
   });
+  const myLocked = lockedIn(me, actions);
   const enemyNames = (session.theirTeam || []).map((member) => name(member.championId)).filter((entry): entry is string => Boolean(entry));
   const rates = await loadRoleRates();
   // Each champion's own role odds go to the ranking (it solves the lane pairing itself); the whole-team guess is shown.
@@ -219,8 +226,7 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
   for (const role of ROLES) {
     const group = lineup.filter((entry) => entry.role === role && !taken.has(championKey(entry.champion)));
     if (!group.length) continue;
-    // A made-up champ select never starts research.
-    if (!options.mock) for (const entry of group) requestMatchups(entry.champion, role, catalog.version);
+    if (research) for (const entry of group) requestMatchups(entry.champion, role, catalog.version, myLocked ? "ahead" : "lane");
     const candidates: PickCandidate[] = group.map((entry) => {
       const stored = storedMatchups(entry.champion, role);
       return { champion: entry.champion, ...traitsOf(entry.champion), kit: laneKit(entry.champion, index, stats), overallWinRate: stored?.overallWinRate ?? null, matchups: stored?.matchups ?? null, record: record(entry.champion) };
@@ -236,17 +242,23 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
     : !lineup.length ? `None of your pool champions is set for ${myRole.toLowerCase()}.`
     : !enemies.length ? "No enemy picks yet: ranked by this patch, your games and your team. Updates as they lock in."
     : null;
-  // Runes and spells for the champion you have locked or hover: your assigned role, else its role in your pool, else its usual role.
+  // Runes and spells for the champion you have locked or hover: the role chosen for it in the Swiftplay lobby, else your
+  // assigned role, else jungle with Smite, else its role in your pool, else its usual role.
   const myChampion = name(me?.championId) || name(me?.championPickIntent);
+  const lobby = swiftplay && !options.mock ? await lcuJson<Lobby>("/lol-lobby/v2/lobby", 1500) : null;
+  const setRole = swiftplayRole(lobby, me?.championId || me?.championPickIntent) || myRole;
+  if (!options.mock && hovered.champion !== myChampion) { hovered.champion = myChampion; hovered.since = Date.now(); }
+  const wanted = research && myChampion !== null && (myLocked || pool.some((entry) => entry.champion === myChampion) || Date.now() - hovered.since >= HOVER_MS);
+  if (research && myChampion) researchQueue.pick(myChampion);
   let loadout: ChampSelectView["loadout"] = null;
   if (myChampion) {
-    const role = myRole || pool.find((entry) => entry.champion === myChampion)?.roles[0] || mainRoleFor(myChampion, championEntry(index, myChampion));
-    if (!options.mock) requestLoadout(myChampion, role, catalog.version, true);
+    const role = setRole || (takesSmite(me) ? "JUNGLE" : null) || poolRole(pool, myChampion) || mainRoleFor(myChampion, championEntry(index, myChampion));
+    if (wanted) requestLoadout(myChampion, role, catalog.version, "now");
     loadout = { champion: myChampion, role, research: loadoutJobState(myChampion, role, catalog.version), entry: storedLoadout(myChampion, role) };
   }
   // Build routes for your champion, scored against the picks so far (enemy roles do not matter here: the whole team).
   let routes: ChampSelectView["routes"] = null;
-  const top = myChampion && loadout ? (await ensureResearchLoaded(), metaBuildFor(myChampion, loadout.role, catalog.version)) : null;
+  const top = myChampion && loadout ? metaBuildFor(myChampion, loadout.role, catalog.version) : null;
   if (myChampion && top?.routes?.length) {
     await ensureRouteChoicesLoaded();
     const brief = await getPlayerBrief(myChampion, enemyNames, null).catch(() => null);
@@ -259,17 +271,16 @@ export async function champSelectView(options: { withChampions?: boolean; mock?:
   }
   // The jungler's opening plan: this mode's, your side of the map.
   let jungle: ChampSelectView["jungle"] = null;
-  const smite = me?.spell1Id === SMITE_KEY || me?.spell2Id === SMITE_KEY;
-  if (myChampion && (myRole === "JUNGLE" || smite)) {
-    const mode: JungleMode = /swift/i.test(flow?.gameData?.queue?.gameMode || "") || queueId === 480 ? "swiftplay" : "ranked";
-    if (!options.mock) requestJunglePlan(myChampion, mode, catalog.version, true);
+  if (myChampion && (setRole === "JUNGLE" || takesSmite(me))) {
+    const mode: JungleMode = swiftplay ? "swiftplay" : "ranked";
+    if (wanted) requestJunglePlan(myChampion, mode, catalog.version, "now");
     jungle = {
       champion: myChampion, mode, team: me?.team === 1 ? "ORDER" : me?.team === 2 ? "CHAOS" : null,
       research: junglePlanState(myChampion, mode, catalog.version), plan: storedJunglePlan(myChampion, mode),
     };
   }
   return withImages({
-    ...base, active: true, queue, myRole, myTurn, myChampion, myLocked: Boolean(me?.championId), allies,
+    ...base, active: true, queue, myRole, myTurn, myChampion, myLocked, allies,
     enemies: shownEnemies, bans, suggestions, loadout, routes, jungle, note,
     laneGuess: myRole && enemyNames.length ? lanePairs(laneOdds(priors, myRole === "BOTTOM" || myRole === "UTILITY" ? ["BOTTOM", "UTILITY"] : [myRole]))
       .filter((lane) => lane.members.length && lane.chance >= 0.05).slice(0, 3)

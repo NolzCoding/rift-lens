@@ -2,6 +2,7 @@ import { readdir } from "node:fs/promises";
 import path from "node:path";
 
 import { championByNumericKey, championEntry, loadChampionIndex, type ChampionEntry } from "@/lib/champion-data";
+import { lockedIn, OFF_RIFT, poolRole, queueKind, readPool, swiftplayRole, takesSmite, type Gameflow, type Lobby } from "@/lib/champion-pool";
 import { aiModelLabel, aiProvider, runAiJson } from "@/lib/ai-runner";
 import { CodexRunError, type CodexJsonOptions } from "@/lib/codex-runner";
 import { lcuJson } from "@/lib/lcu";
@@ -11,7 +12,12 @@ import {
   hasFreshMetaBuild, isMetaRole, majorMinor, META_BUILDS, registerResearchedBuilds, setCurrentMetaVersion,
   type BuildRoute, type MetaBuild, type MetaOption, type MetaRole, type MetaSlot,
 } from "@/lib/meta-builds";
+import { patchFreshness, researchDue, sameChampion, sitePatch, type PatchFreshness } from "@/lib/research-answer";
+import { problemOf, researchQueue } from "@/lib/research-queue";
+import { knownRoleRates, likeliestRole, loadRoleRates, roleOdds, type RatesFile } from "@/lib/role-rates";
 import type { LiveGameSnapshot } from "@/lib/types";
+
+export { patchFreshness, type PatchFreshness };
 
 // Web research of the current-patch build for any champion/role (Codex CLI with live web search, this call only),
 // validated against Riot's item catalog before anything is stored or used. Stored entries are loaded into the
@@ -55,7 +61,6 @@ export type RawResearch = {
 };
 type RawRouteInfo = { name: string; share: number | null; winRate: number | null; games: number | null; summary: string };
 export type DroppedItem = { item: string; where: string; reason: string };
-export type PatchFreshness = "current" | "previous" | "stale";
 export type ValidationResult =
   | { ok: true; build: MetaBuild; dropped: DroppedItem[]; warnings: string[]; freshness: PatchFreshness; notes: string }
   | { ok: false; reason: string; dropped: DroppedItem[]; warnings: string[] };
@@ -76,19 +81,6 @@ function clean(value: unknown, max: number) {
 /** A percentage the source showed: finite 0..100, one decimal; anything else is dropped. */
 function percent(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100 ? Math.round(value * 10) / 10 : undefined;
-}
-
-/** "current" = same major.minor as Data Dragon; "previous" = one patch behind (sites often lag a day); else "stale". */
-export function patchFreshness(dataPatch: string | null | undefined, dataDragonVersion: string): PatchFreshness {
-  const data = majorMinor(dataPatch);
-  const current = majorMinor(dataDragonVersion);
-  if (!data || !current) return "stale";
-  if (data === current) return "current";
-  const [dataMajor, dataMinor] = data.split(".").map(Number);
-  const [major, minor] = current.split(".").map(Number);
-  if (dataMajor === major && dataMinor === minor - 1) return "previous";
-  if (minor === 1 && dataMajor === major - 1) return "previous";
-  return "stale";
 }
 
 /** Registrable domain ("www.op.gg" → "op.gg", "eu.lolalytics.com" → "lolalytics.com"); null for non-http(s) URLs. */
@@ -187,7 +179,7 @@ export function validateResearch(raw: unknown, ctx: ValidateContext): Validation
   const reject = (reason: string): ValidationResult => ({ ok: false, reason, dropped, warnings });
   if (!raw || typeof raw !== "object") return reject("The research answer was not a JSON object.");
   const input = raw as Partial<RawResearch>;
-  if (championKey(String(input.champion || "")) !== championKey(ctx.champion)) return reject(`The research answered for "${clean(input.champion, 40)}", not ${ctx.champion}.`);
+  if (!sameChampion(input.champion, ctx.champion)) return reject(`The research answered for "${clean(input.champion, 40)}", not ${ctx.champion}.`);
   if (input.role !== ctx.role) warnings.push(`Answer named role ${clean(input.role, 12) || "none"}; stored as ${ctx.role}.`);
 
   // Sources: http(s) URLs from at least two different sites.
@@ -305,7 +297,7 @@ export function validateResearch(raw: unknown, ctx: ValidateContext): Validation
   }
   const mainInfo = routeInfo(input.mainRoute);
 
-  const dataPatch = majorMinor(typeof input.patch === "string" ? input.patch : "");
+  const dataPatch = sitePatch(input.patch);
   const freshness = patchFreshness(dataPatch, ctx.version);
   if (freshness === "stale") warnings.push(`Sites' patch ${clean(input.patch, 16) || "unknown"} is not Data Dragon ${majorMinor(ctx.version)} or the one before: marked stale.`);
   const build: MetaBuild = {
@@ -375,7 +367,7 @@ export type ResearchOutcome = { result: ValidationResult; raw: unknown; duration
 /** One web-search Codex call for this champion/role on Data Dragon `version`, then validation. Throws on a Codex failure. */
 export async function researchBuild(champion: string, role: MetaRole, version: string, options: { catalog?: ItemCatalog; run?: ResearchRun } = {}): Promise<ResearchOutcome> {
   const catalog = options.catalog || await getItemCatalog();
-  if (catalog.fallback || catalog.byId.size < 100) throw new CodexRunError("Riot item data is unavailable, so a researched build could not be validated.");
+  if (catalog.fallback || catalog.byId.size < 100) throw new CodexRunError("Riot item data is unavailable, so a researched build could not be validated.", "", "data");
   const started = Date.now();
   const provider = options.run ? "codex" : await aiProvider();
   const raw = await (options.run || runAiJson)({
@@ -469,7 +461,8 @@ async function saveResearch(entry: StoredResearch) {
 }
 
 // ---------------------------------------------------------------------------
-// Scheduling: fire-and-forget, single-flight per champion+role, one research at a time, once per patch, 30-min backoff
+// Scheduling: fire-and-forget, single-flight per champion+role, one research at a time (a second for the locked champion),
+// once per patch, 30-min backoff
 // ---------------------------------------------------------------------------
 
 export type ResearchTrigger = "champ-select" | "live" | "manual";
@@ -490,7 +483,7 @@ export type RequestStatus = "started" | "running" | "busy" | "fresh" | "attempte
 export type RequestOutcome = { status: RequestStatus; message: string; job: ResearchJob | null; retryAt?: string };
 export type ResearchRunner = (champion: string, role: MetaRole, version: string, trigger: ResearchTrigger) => Promise<{ ok: true } | { ok: false; reason: string }>;
 export type SchedulerState = {
-  running: { key: string; promise: Promise<void> } | null;
+  running: Array<{ key: string; promise: Promise<void> }>;
   jobs: Map<string, ResearchJob>;
   failures: Map<string, { at: number; count: number; patch: string }>;
 };
@@ -500,16 +493,20 @@ type SchedulerDeps = {
   /** Researched entries known now (defaults to the in-memory store). */
   researched?: () => readonly MetaBuild[];
   curated?: readonly MetaBuild[];
+  /** Why automatic research waits (the provider is signed out or out of usage; lib/research-queue.ts), or null. */
+  paused?: () => string | null;
 };
-export type ResearchRequest = { champion: string; role: MetaRole; version: string; trigger: ResearchTrigger; force?: boolean };
+/** `urgent`: the champion is locked in or being played, so it does not wait for a research of one that was only hovered. */
+export type ResearchRequest = { champion: string; role: MetaRole; version: string; trigger: ResearchTrigger; force?: boolean; urgent?: boolean };
 
-export const newSchedulerState = (): SchedulerState => ({ running: null, jobs: new Map(), failures: new Map() });
+export const newSchedulerState = (): SchedulerState => ({ running: [], jobs: new Map(), failures: new Map() });
 
 /**
  * request() never waits for the research: it starts it in the background and returns at once. Automatic triggers skip
  * when a current-patch entry exists, when this champion+role was already researched on this patch, or within 30 min of
- * a failure (and after 3 failures on one patch). A manual request (force) skips those checks; nothing ever runs two
- * researches at once or the same champion+role twice in parallel.
+ * a failure (and after 3 failures on one patch). A provider that could not answer at all (signed out, usage limit) does
+ * not count as a failure of the champion. A manual request (force) skips those checks. One research runs at a time, two
+ * when the second is urgent, never the same champion+role twice in parallel.
  */
 export function createResearchScheduler(state: SchedulerState, deps: SchedulerDeps) {
   const now = deps.now || Date.now;
@@ -518,17 +515,22 @@ export function createResearchScheduler(state: SchedulerState, deps: SchedulerDe
   function request(input: ResearchRequest): RequestOutcome {
     const key = researchKey(input.champion, input.role);
     const patch = majorMinor(input.version) || input.version;
-    if (state.running?.key === key) return { status: "running", message: `Already researching ${input.champion} ${input.role}.`, job: state.jobs.get(key) || null };
-    if (state.running) {
-      const other = state.jobs.get(state.running.key);
-      return { status: "busy", message: `Another research is running (${other ? `${other.champion} ${other.role}` : state.running.key}); try again when it finishes.`, job: null };
+    if (state.running.some((job) => job.key === key)) return { status: "running", message: `Already researching ${input.champion} ${input.role}.`, job: state.jobs.get(key) || null };
+    if (state.running.length >= (input.urgent ? 2 : 1)) {
+      const other = state.jobs.get(state.running[0].key);
+      return { status: "busy", message: `Another research is running (${other ? `${other.champion} ${other.role}` : state.running[0].key}); try again when it finishes.`, job: null };
     }
+    const list = input.force ? [] : researched();
+    const known = list.find((entry) => championKey(entry.champion) === championKey(input.champion) && entry.role === input.role);
+    // This patch's research that found only the previous patch's numbers is looked up again a few days later.
+    const recheck = Boolean(known && known.routes !== undefined && majorMinor(known.researchedOn) === patch && researchDue(known, input.version, now()));
     if (!input.force) {
-      const list = researched();
-      if (hasFreshMetaBuild(input.champion, input.role, input.version, list, curated)) return { status: "fresh", message: `A patch ${patch} build for ${input.champion} ${input.role} is already known.`, job: null };
-      if (list.some((entry) => championKey(entry.champion) === championKey(input.champion) && entry.role === input.role && majorMinor(entry.researchedOn) === patch && entry.routes !== undefined)) {
+      if (!recheck && hasFreshMetaBuild(input.champion, input.role, input.version, list, curated)) return { status: "fresh", message: `A patch ${patch} build for ${input.champion} ${input.role} is already known.`, job: null };
+      if (!recheck && known && majorMinor(known.researchedOn) === patch && known.routes !== undefined) {
         return { status: "attempted", message: `${input.champion} ${input.role} was already researched on patch ${patch}.`, job: null };
       }
+      const paused = deps.paused?.();
+      if (paused) return { status: "backoff", message: paused, job: state.jobs.get(key) || null };
       const failure = state.failures.get(key);
       if (failure && failure.patch === patch && failure.count >= MAX_AUTO_FAILURES_PER_PATCH) {
         return { status: "backoff", message: `Research for ${input.champion} ${input.role} failed ${failure.count} times on patch ${patch}; use Refresh build data to retry.`, job: state.jobs.get(key) || null };
@@ -540,9 +542,10 @@ export function createResearchScheduler(state: SchedulerState, deps: SchedulerDe
     const startedAt = now();
     const job: ResearchJob = { key, champion: input.champion, role: input.role, trigger: input.trigger, state: "researching", startedAt: new Date(startedAt).toISOString(), finishedAt: null, durationMs: null, error: null, version: input.version };
     state.jobs.set(key, job);
-    const finish = (error: string | null) => {
+    const finish = (error: string | null, counted = true) => {
       const finishedAt = now();
       state.jobs.set(key, { ...job, state: error ? "failed" : "done", finishedAt: new Date(finishedAt).toISOString(), durationMs: finishedAt - startedAt, error });
+      if (error && !counted) return;
       if (error) {
         const previous = state.failures.get(key);
         state.failures.set(key, { at: finishedAt, count: previous && previous.patch === patch ? previous.count + 1 : 1, patch });
@@ -551,16 +554,23 @@ export function createResearchScheduler(state: SchedulerState, deps: SchedulerDe
     const promise = Promise.resolve()
       .then(() => deps.run(input.champion, input.role, input.version, input.trigger))
       .then((outcome) => finish(outcome.ok ? null : outcome.reason))
-      .catch((error: unknown) => finish(error instanceof CodexRunError ? `${error.message}${error.details ? ` ${error.details.slice(-300)}` : ""}` : error instanceof Error ? error.message : "Research failed."))
-      .finally(() => { if (state.running?.key === key) state.running = null; });
-    state.running = { key, promise };
+      .catch((error: unknown) => finish(error instanceof CodexRunError ? `${error.message}${error.details ? ` ${error.details.slice(-300)}` : ""}` : error instanceof Error ? error.message : "Research failed.", !problemOf(error)))
+      .finally(() => { state.running = state.running.filter((job) => job.key !== key); });
+    state.running.push({ key, promise });
     return { status: "started", message: `Researching ${input.champion} ${input.role} for patch ${patch}…`, job };
   }
-  return { request, jobs: () => [...state.jobs.values()], running: () => state.running?.key ?? null, idle: () => state.running?.promise ?? Promise.resolve() };
+  return { request, jobs: () => [...state.jobs.values()], running: () => state.running[0]?.key ?? null, idle: async () => { await Promise.all(state.running.map((job) => job.promise)); } };
 }
 
-/** The real runner: research, validate, store, register. Rejected answers are not stored (the job records why). */
-async function runAndStore(champion: string, role: MetaRole, version: string, trigger: ResearchTrigger): Promise<{ ok: true } | { ok: false; reason: string }> {
+/** The real runner, counted in the shared research limit; a provider that cannot answer pauses all research. */
+const runAndStore: ResearchRunner = (...job) => {
+  const work = researchAndStore(...job).catch((error: unknown) => { researchQueue.reportProblem(error); throw error; });
+  researchQueue.track(work);
+  return work;
+};
+
+/** Research, validate, store, register. Rejected answers are not stored (the job records why). */
+async function researchAndStore(champion: string, role: MetaRole, version: string, trigger: ResearchTrigger): Promise<{ ok: true } | { ok: false; reason: string }> {
   await ensureResearchLoaded();
   const catalog = await getItemCatalog();
   const outcome = await researchBuild(champion, role, catalog.version || version, { catalog });
@@ -583,10 +593,10 @@ type TriggerState = {
   champSelect: { lastRun: number; running: boolean; seen: string | null; last: { champion: string; role: MetaRole; assigned: MetaRole | null; swiftplay: boolean; at: number } | null };
   live: { lastRun: number };
 };
-const triggers: TriggerState = ((globalThis as { __riftLensResearchTriggersV1?: TriggerState }).__riftLensResearchTriggersV1 ??= {
+const triggers: TriggerState = ((globalThis as { __riftLensResearchTriggersV2?: TriggerState }).__riftLensResearchTriggersV2 ??= {
   scheduler: newSchedulerState(), champSelect: { lastRun: 0, running: false, seen: null, last: null }, live: { lastRun: 0 },
 });
-const scheduler = () => createResearchScheduler(triggers.scheduler, { run: runAndStore });
+const scheduler = () => createResearchScheduler(triggers.scheduler, { run: runAndStore, paused: () => { researchQueue.pump(); return researchQueue.paused(); } });
 
 /** Starts (or reports) a research; returns at once. */
 export function requestResearch(input: ResearchRequest): RequestOutcome {
@@ -608,14 +618,21 @@ export async function researchOverview(): Promise<ResearchOverview> {
 // Role choice and triggers
 // ---------------------------------------------------------------------------
 
-// Junglers cannot be told apart by Data Dragon tags (they are Fighters/Assassins/Tanks like top laners).
-const JUNGLERS = new Set(["Amumu", "Bel'Veth", "Briar", "Diana", "Ekko", "Elise", "Evelynn", "Fiddlesticks", "Graves", "Hecarim", "Ivern", "Jarvan IV", "Karthus", "Kayn", "Kha'Zix", "Kindred", "Lee Sin", "Lillia", "Master Yi", "Nidalee", "Nocturne", "Nunu & Willump", "Rammus", "Rek'Sai", "Rengar", "Sejuani", "Shaco", "Shyvana", "Skarner", "Udyr", "Vi", "Viego", "Volibear", "Warwick", "Xin Zhao", "Zac", "Zyra"].map(championKey));
+/** A role this rare for the champion is an off-role pick: a build researched for it does not make it the usual role. */
+const USUAL_ROLE_SHARE = 0.1;
 
-/** The champion's usual role: a curated/researched entry's role first, then a jungler list, then Data Dragon tags. */
-export function mainRoleFor(champion: string, entry: ChampionEntry | null, researched: readonly MetaBuild[] = [...store.stored.values()].map((stored) => stored.build)): MetaRole {
-  const known = [...META_BUILDS, ...researched].find((build) => championKey(build.champion) === championKey(champion));
-  if (known) return known.role;
-  if (JUNGLERS.has(championKey(champion))) return "JUNGLE";
+/**
+ * The champion's usual role, from its play rates (lib/role-rates.ts); between roles it is really played in, one with a
+ * known build wins. Without play rates: the role of a known build, then Data Dragon tags.
+ */
+export function mainRoleFor(champion: string, entry: ChampionEntry | null, researched: readonly MetaBuild[] = [...store.stored.values()].map((stored) => stored.build), rates: RatesFile | null = knownRoleRates()): MetaRole {
+  const known = [...META_BUILDS, ...researched].filter((build) => championKey(build.champion) === championKey(champion)).map((build) => build.role);
+  if (entry && Object.values(rates?.rates[entry.key] || {}).some((rate) => rate && rate > 0)) {
+    const odds = roleOdds(entry, rates);
+    const played = known.filter((role) => odds[role] >= USUAL_ROLE_SHARE).sort((a, b) => odds[b] - odds[a]);
+    return played[0] || likeliestRole(odds).role;
+  }
+  if (known.length) return known[0];
   const [first, second] = entry?.tags || [];
   if (first === "Marksman") return "BOTTOM";
   if (first === "Support" || (first === "Mage" && second === "Support")) return "UTILITY";
@@ -627,13 +644,14 @@ export function mainRoleFor(champion: string, entry: ChampionEntry | null, resea
 /**
  * Live trigger: the position Riot's Live Client reports for the player (`live`) wins whenever it is a standard one, in
  * Swiftplay too: it is the lane being played right now (it is the client's lane guesses in match history that are
- * unreliable). Otherwise the champ-select assigned position, else the engine's inferred position, else the main role;
- * Swiftplay assignments/inferences fall back to the main role.
+ * unreliable). In Swiftplay the role `chosen` for this champion in the lobby comes next, and other assignments/inferences
+ * fall back to the main role; elsewhere the champ-select assigned position, else the engine's inferred position, else the
+ * main role.
  */
-export function chooseResearchRole(input: { live?: string | null; assigned?: string | null; inferred?: string | null; swiftplay: boolean; main: MetaRole }): MetaRole {
+export function chooseResearchRole(input: { live?: string | null; chosen?: string | null; assigned?: string | null; inferred?: string | null; swiftplay: boolean; main: MetaRole }): MetaRole {
   const live = (input.live || "").toUpperCase();
   if (isMetaRole(live)) return live;
-  if (input.swiftplay) return input.main;
+  if (input.swiftplay) return isMetaRole(input.chosen) ? input.chosen : input.main;
   const assigned = (input.assigned || "").toUpperCase();
   if (isMetaRole(assigned)) return assigned;
   const inferred = (input.inferred || "").toUpperCase();
@@ -641,8 +659,11 @@ export function chooseResearchRole(input: { live?: string | null; assigned?: str
   return input.main;
 }
 
-type ChampSelectSession = { localPlayerCellId?: number; myTeam?: Array<{ cellId?: number; championId?: number; championPickIntent?: number; assignedPosition?: string }> };
-type GameflowSession = { gameData?: { queue?: { id?: number; gameMode?: string } } };
+type ChampSelectSession = {
+  localPlayerCellId?: number;
+  myTeam?: Array<{ cellId?: number; championId?: number; championPickIntent?: number; assignedPosition?: string; spell1Id?: number; spell2Id?: number }>;
+  actions?: Array<Array<{ actorCellId?: number; type?: string; completed?: boolean; isInProgress?: boolean }>>;
+};
 
 async function champSelectPass() {
   const session = await lcuJson<ChampSelectSession>("/lol-champ-select/v1/session", 2000);
@@ -651,18 +672,22 @@ async function champSelectPass() {
   if (!me || !id) { triggers.champSelect.seen = null; return; }
   const catalog = await getItemCatalog();
   if (catalog.fallback) return;
+  // ARAM and other modes have a champ select too: a Summoner's Rift build is no use there.
+  const { rift, swiftplay } = queueKind(await lcuJson<Gameflow>("/lol-gameflow/v1/session", 2000));
+  if (!rift) return;
   const index = await loadChampionIndex(catalog.version);
   const entry = championByNumericKey(index, id);
   if (!entry) return;
-  // Hovering through champions must not start researches: the same champion has to be seen on two passes (~10s apart).
-  if (triggers.champSelect.seen !== entry.name) { triggers.champSelect.seen = entry.name; return; }
-  const flow = await lcuJson<GameflowSession>("/lol-gameflow/v1/session", 2000);
-  const swiftplay = /swift/i.test(flow?.gameData?.queue?.gameMode || "") || flow?.gameData?.queue?.id === 480;
+  // Hovering through champions must not start researches: one that is not locked in has to be seen on two passes (~10s apart).
+  const locked = lockedIn(me, (session!.actions || []).flat());
+  if (!locked && triggers.champSelect.seen !== entry.name) { triggers.champSelect.seen = entry.name; return; }
+  triggers.champSelect.seen = entry.name;
   const assignedRaw = (me.assignedPosition || "").toUpperCase();
   const assigned = isMetaRole(assignedRaw) ? assignedRaw : null;
-  const role = chooseResearchRole({ assigned, swiftplay, main: mainRoleFor(entry.name, entry) });
+  const [pool, lobby] = await Promise.all([readPool(), swiftplay ? lcuJson<Lobby>("/lol-lobby/v2/lobby", 2000) : null, loadRoleRates()]);
+  const role = chooseResearchRole({ chosen: swiftplayRole(lobby, id), assigned, swiftplay, main: (takesSmite(me) ? "JUNGLE" : null) || poolRole(pool?.champions || [], entry.name) || mainRoleFor(entry.name, entry) });
   triggers.champSelect.last = { champion: entry.name, role, assigned, swiftplay, at: Date.now() };
-  const outcome = requestResearch({ champion: entry.name, role, version: catalog.version, trigger: "champ-select" });
+  const outcome = requestResearch({ champion: entry.name, role, version: catalog.version, trigger: "champ-select", urgent: locked });
   if (outcome.status === "started") console.info(`[rift-lens] champ select: ${outcome.message}`);
 }
 
@@ -675,11 +700,10 @@ export function scheduleChampSelectResearch() {
   void ensureResearchLoaded().then(champSelectPass).catch(() => undefined).finally(() => { state.running = false; });
 }
 
-const OFF_RIFT = /aram|arena|cherry|urf|nexusblitz|ultbook|swarm|strawberry|brawl|tutorial|practicetool/i;
-
 /** Live poll: at most every 30s, research the active champion when it has no current-patch build. Never blocks. */
 export function scheduleLiveResearch(snapshot: LiveGameSnapshot) {
   try {
+    researchQueue.saw("game");
     const state = triggers.live;
     if (Date.now() - state.lastRun < LIVE_INTERVAL_MS) return;
     state.lastRun = Date.now();
@@ -687,8 +711,7 @@ export function scheduleLiveResearch(snapshot: LiveGameSnapshot) {
     const champion = snapshot.activePlayer.champion;
     const version = snapshot.dataDragonVersion;
     void (async () => {
-      await ensureResearchLoaded();
-      const index = await loadChampionIndex(version);
+      const [pool, index] = await Promise.all([readPool(), loadChampionIndex(version), loadRoleRates(), ensureResearchLoaded()]);
       const entry = championEntry(index, champion);
       const name = entry?.name || champion;
       const pick = triggers.champSelect.last;
@@ -697,8 +720,9 @@ export function scheduleLiveResearch(snapshot: LiveGameSnapshot) {
       // Riot's live position only (not the team-gap / champion-role guesses), so a Yone in mid gets a mid build researched
       // while the top build stands in for it.
       const live = snapshot.activePlayer.positionBasis === "riot-position" ? snapshot.activePlayer.position : null;
-      const role = chooseResearchRole({ live, assigned: fromChampSelect?.assigned, inferred: snapshot.activePlayer.position, swiftplay, main: mainRoleFor(name, entry) });
-      const outcome = requestResearch({ champion: name, role, version, trigger: "live" });
+      const main = poolRole(pool?.champions || [], name) || mainRoleFor(name, entry);
+      const role = chooseResearchRole({ live, chosen: fromChampSelect?.swiftplay ? fromChampSelect.role : null, assigned: fromChampSelect?.assigned, inferred: snapshot.activePlayer.position, swiftplay, main });
+      const outcome = requestResearch({ champion: name, role, version, trigger: "live", urgent: true });
       if (outcome.status === "started") console.info(`[rift-lens] live game: ${outcome.message}`);
     })().catch(() => undefined);
   } catch { /* Never affects the poll. */ }
@@ -706,7 +730,7 @@ export function scheduleLiveResearch(snapshot: LiveGameSnapshot) {
 
 /** Manual refresh (POST /api/meta-research): canonical champion name + role (main role when none is given). */
 export async function requestManualResearch(championInput: string, roleInput: unknown): Promise<RequestOutcome & { champion: string; role: MetaRole }> {
-  await ensureResearchLoaded();
+  await Promise.all([ensureResearchLoaded(), loadRoleRates()]);
   const catalog = await getItemCatalog();
   if (catalog.fallback || catalog.byId.size < 100) throw new Error("Riot item data is unavailable right now; try again shortly.");
   const index = await loadChampionIndex(catalog.version);

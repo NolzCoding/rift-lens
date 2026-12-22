@@ -28,6 +28,10 @@ export function replayApi<T = ReplayApiPayload>(
       (response) => {
         let text = "";
         response.setEncoding("utf8");
+        // The game closing half way through an answer: no "end" and no error on the request follow.
+        const cutOff = () => reject(new Error("League closed the connection."));
+        response.on("error", cutOff);
+        response.on("close", cutOff);
         response.on("data", (chunk) => { text += chunk; });
         response.on("end", () => {
           if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {

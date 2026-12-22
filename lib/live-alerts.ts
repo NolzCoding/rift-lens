@@ -77,8 +77,10 @@ export function deriveAlerts(prev: LiveGameSnapshot | null, next: LiveGameSnapsh
       const important = key === laneKey || enemy.threat === "critical" || enemy.threat === "high";
       for (const level of POWER_LEVELS) {
         if (enemy.level >= level && before.level < level) {
+          // Reaching 11 or 16 two levels after you is no spike to respect; a first ultimate always is.
+          const matters = level === 6 || next.activePlayer.level - enemy.level < 2;
           alerts.push({
-            id: `lvl:${key}:${level}`, kind: "enemy-level", priority: important ? "high" : "normal",
+            id: `lvl:${key}:${level}`, kind: "enemy-level", priority: important && matters ? "high" : "normal",
             text: `${enemy.champion} hit level ${level}${level === 6 ? " — ult online" : ""}`,
             speech: level === 6 ? `${enemy.champion} has ultimate` : `${enemy.champion} is level ${level}`,
             call: level === 6 ? `${enemy.champion} has ult — don't walk up alone` : `${enemy.champion} hit ${level} — respect the spike`,

@@ -4,6 +4,7 @@ import { ensureResearchLoaded, scheduleChampSelectResearch, scheduleLiveResearch
 import { handleOffline, recordSnapshot, soldItemIdsForGame } from "@/lib/game-recorder";
 import { scheduleItemSetCapture } from "@/lib/item-set-import";
 import { scheduleLiveJunglePlan } from "@/lib/jungle-plan";
+import { refuseForeign } from "@/lib/local-request";
 import { normalizeLiveData, type RawLiveData } from "@/lib/live-game";
 import { getPlayerBrief, scheduleMatchHistoryImport } from "@/lib/player-profile";
 import { captureRawSample } from "@/lib/raw-capture";
@@ -12,7 +13,9 @@ import { replayApi } from "@/lib/replay-api";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   try {
     const raw = await replayApi<RawLiveData>("/liveclientdata/allgamedata", "GET", undefined, 2200);
     // Fire-and-forget raw sample for the replay test suite (scripts/check.ts); never throws or blocks.

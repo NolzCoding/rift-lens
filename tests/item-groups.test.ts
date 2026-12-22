@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 import { configureChampionTraits } from "@/lib/champion-traits";
 import { configureItemGroups, conflict, extractItemGroups, filledGroups, groupsOf, setItemGroupsForTest } from "@/lib/item-groups";
-import { findItem, getItemCatalog, itemRecipe, normalizeLiveData, type ItemCatalog, type RawLiveData } from "@/lib/live-game";
+import { findItem, getItemCatalog, itemRecipe, normalizeLiveData, resetGameMemory, type ItemCatalog, type RawLiveData } from "@/lib/live-game";
 import { lockedGroups, resolveBuys } from "@/lib/live-help-build";
 import { registerResearchedBuilds } from "@/lib/meta-builds";
 import type { LiveGameSnapshot, PlayerBrief } from "@/lib/types";
@@ -130,7 +130,8 @@ const brief = (extra: Partial<PlayerBrief> = {}): PlayerBrief => ({
   champion: "Caitlyn", gamesOnChampion: 2, winRateOnChampion: 1, usualBuild: ["Hexoptics C44", "Lord Dominik's Regards"], usualBuildGames: 2, pinnedBuild: null, importedBuild: null,
   preferredItems: [], avoidItems: [], matchupNote: null, killerNotes: [], issues: [], focus: null, notes: [], lines: [], ...extra,
 });
-const run = (input: RawLiveData, extra: Partial<PlayerBrief> | null = {}) => normalizeLiveData(input, { loadBrief: async () => extra === null ? null : brief(extra), soldItemIds: () => [] });
+// Every call is its own scenario on one shared roster (see resetGameMemory).
+const run = (input: RawLiveData, extra: Partial<PlayerBrief> | null = {}) => { resetGameMemory(); return normalizeLiveData(input, { loadBrief: async () => extra === null ? null : brief(extra), soldItemIds: () => [] }); };
 const pathText = (snap: LiveGameSnapshot) => snap.buildPath.steps.map((s) => `${s.item}(${s.status})`).join(" > ");
 const everything = (snap: LiveGameSnapshot) => [
   ...snap.recommendations.map((rec) => rec.itemId), ...snap.recommendations.flatMap((rec) => rec.nextStep ? [rec.nextStep.itemId] : []),

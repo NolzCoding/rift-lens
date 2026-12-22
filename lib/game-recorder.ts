@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { lcuLastGameResult } from "@/lib/lcu";
+import { csRange, csTargetCall, csText } from "@/lib/live-coach";
 import {
   deriveFirstBack,
   FEED_GAP_SECONDS,
@@ -18,11 +19,14 @@ import {
 import { rebuildProfile } from "@/lib/player-profile";
 import type { GameRecord, GameRecordDeath, LiveGameSnapshot, LiveItem, PlayerFocus } from "@/lib/types";
 
-type ItemInfo = { cost: number; from: number[]; into: number[] };
+/** `gift` = never bought (rune boots, quest upgrades, free champion items); `pet` = jungle companion, used up by the game. */
+type ItemInfo = { cost: number; from: number[]; into: number[]; gift?: boolean; pet?: boolean };
 type Catalog = Map<number, ItemInfo>;
+/** `slot` = boots worked out from move speed (lib/boots-slot.ts), not listed by the game. */
+type Inventory = Map<number, { name: string; count: number; price: number; slot?: boolean }>;
 type Session = {
   record: GameRecord;
-  items: Map<number, { name: string; count: number; price: number }>;
+  items: Inventory;
   wasDead: boolean;
   lastTime: number;
   lastCs: number;
@@ -46,10 +50,12 @@ type RecorderState = {
 const WRITE_EVERY_MS = 15_000;
 const OFFLINE_FINALIZE_MS = 60_000;
 const SKIPPED_MODES = /practicetool|tutorial/i;
-// Automatic upgrades that are not purchases (tear items, support quest).
+// Automatic changes that are not purchases (tear items, support quest, a used Seeker's Armguard).
 const TRANSFORMS: Record<number, number[]> = {
-  3004: [3042], 3003: [3040], 3119: [3121], 3865: [3866], 3866: [3867], 3867: [3869, 3870, 3871, 3876, 3877],
+  3004: [3042], 3003: [3040], 3119: [3121], 3865: [3866], 3866: [3867], 3867: [3869, 3870, 3871, 3876, 3877], 2420: [2421],
 };
+/** Items a recipe takes in place of the one it lists (a Shattered Armguard still builds into Zhonya's Hourglass). */
+const RECIPE_STAND_IN: Record<number, number> = { 2421: 2420 };
 
 const globalStore = globalThis as typeof globalThis & { __riftLensRecorderV1?: RecorderState };
 const state: RecorderState = globalStore.__riftLensRecorderV1 ??= {
@@ -63,12 +69,16 @@ function loadCatalog(): Promise<Catalog | null> {
     try {
       const versions = await (await fetch("https://ddragon.leagueoflegends.com/api/versions.json", { signal: AbortSignal.timeout(3000) })).json() as string[];
       const payload = await (await fetch(`https://ddragon.leagueoflegends.com/cdn/${versions[0]}/data/en_US/item.json`, { signal: AbortSignal.timeout(3000) })).json() as {
-        data?: Record<string, { from?: string[]; into?: string[]; gold?: { total?: number; purchasable?: boolean } }>;
+        data?: Record<string, { from?: string[]; into?: string[]; tags?: string[]; gold?: { total?: number; purchasable?: boolean } }>;
       };
       const catalog: Catalog = new Map();
       for (const [id, item] of Object.entries(payload.data || {})) {
-        if (Number(id) >= 100000 || !item.gold?.purchasable) continue;
-        catalog.set(Number(id), { cost: item.gold.total || 0, from: (item.from || []).map(Number), into: (item.into || []).map(Number) });
+        if (Number(id) >= 100000 || !item.gold) continue;
+        const tags = item.tags || [];
+        catalog.set(Number(id), {
+          cost: item.gold.total || 0, from: (item.from || []).map(Number), into: (item.into || []).map(Number),
+          gift: !item.gold.purchasable || !item.gold.total, pet: tags.includes("Jungle") && !tags.includes("Consumable") && !tags.includes("Trinket"),
+        });
       }
       if (!catalog.size) throw new Error("Empty item catalog");
       return catalog;
@@ -83,12 +93,13 @@ function loadCatalog(): Promise<Catalog | null> {
 
 const isTrinket = (item: Pick<LiveItem, "id" | "name">) => isTrinketItem(item);
 const isConsumable = (item: Pick<LiveItem, "id" | "name">) => isConsumableItem(item);
+const isAnyBoots = (item: { name: string }) => isUpgradedBoots(item.name) || /^boots$/i.test(item.name);
 
 function isCompleted(item: { id: number; name: string; price: number }, catalog: Catalog | null) {
   if (isUpgradedBoots(item.name) || /^boots$/i.test(item.name) || isConsumable(item) || isTrinket(item)) return false;
   const info = catalog?.get(item.id);
   if (!info) return item.price >= 2000;
-  return info.cost >= 2000 && !info.into.some((id) => catalog?.has(id));
+  return info.cost >= 2000 && !info.into.some((id) => catalog?.has(id) && !catalog.get(id)!.gift);
 }
 
 function recipeTree(id: number, catalog: Catalog, seen = new Set<number>()) {
@@ -101,12 +112,12 @@ function recipeTree(id: number, catalog: Catalog, seen = new Set<number>()) {
 }
 
 function inventory(items: LiveItem[]) {
-  const map = new Map<number, { name: string; count: number; price: number }>();
+  const map: Inventory = new Map();
   for (const item of items) {
     if (!item.id || isTrinket(item)) continue;
     const entry = map.get(item.id);
     if (entry) entry.count += Math.max(1, item.count);
-    else map.set(item.id, { name: item.name, count: Math.max(1, item.count), price: item.price });
+    else map.set(item.id, { name: item.name, count: Math.max(1, item.count), price: item.price, ...(item.bootsSlot ? { slot: true } : {}) });
   }
   return map;
 }
@@ -117,6 +128,8 @@ function fallbackGameId(snapshot: LiveGameSnapshot) {
 }
 
 const gameKey = (snapshot: LiveGameSnapshot) => safeId(snapshot.gameId || fallbackGameId(snapshot)).slice(0, 24);
+/** The enemy in your role; without one the live screen shows the biggest threat, who is not a lane opponent. */
+const laneOpponentOf = (snapshot: LiveGameSnapshot) => snapshot.matchup.basis === "highest-threat" ? null : snapshot.laneOpponent?.champion || null;
 const itemNames = (items: LiveItem[]) => items.filter((item) => !isTrinket(item)).map((item) => item.name);
 
 function stamp(date: Date) {
@@ -136,7 +149,7 @@ function newRecord(snapshot: LiveGameSnapshot, key: string): GameRecord {
     modeLabel: snapshot.game.modeLabel,
     result: "unknown",
     durationSeconds: 0,
-    laneOpponent: snapshot.laneOpponent?.champion || null,
+    laneOpponent: laneOpponentOf(snapshot),
     allies: snapshot.allies.map((player) => player.champion),
     enemies: snapshot.enemies.map((player) => player.champion),
     final: { kills: 0, deaths: 0, assists: 0, cs: 0, level: 1, items: [] },
@@ -191,6 +204,8 @@ async function latestRecordOnDisk(key: string) {
 async function openSession(snapshot: LiveGameSnapshot, key: string, catalog: Catalog | null): Promise<Session> {
   const time = snapshot.game.time;
   const existing = state.sessions.get(key)?.record || await latestRecordOnDisk(key);
+  // Rift Lens restarted on the post-game screen: this game is already on record.
+  if (existing?.endedAt && existing.result !== "unknown" && Math.abs(time - existing.durationSeconds) <= 30) return { ...sessionFrom(existing, snapshot, true), finalized: true };
   // Same game continuing (server restart or reconnect after an offline finalize without a known result).
   if (existing && time >= existing.durationSeconds - 30 && (!existing.endedAt || existing.result === "unknown")) {
     existing.endedAt = null;
@@ -227,6 +242,9 @@ function diffInventory(session: Session, snapshot: LiveGameSnapshot, catalog: Ca
     const after = next.get(id)?.count || 0;
     if (entry.count > after) removed.push({ id, name: entry.name, price: entry.price, count: entry.count - after });
   }
+  // Boots in the role-quest slot are an estimate that can come and go: they leave without a sale, and count as bought once.
+  const bootsHidden = [...session.items.values(), ...next.values()].some((entry) => entry.slot);
+  const bootsKept = (entry: { name: string }) => bootsHidden && isAnyBoots(entry);
   session.items = next;
   if (!added.length && !removed.length) return false;
 
@@ -238,8 +256,8 @@ function diffInventory(session: Session, snapshot: LiveGameSnapshot, catalog: Ca
   const maxAddedPrice = Math.max(0, ...added.filter((entry) => entry.count > 0 && !isConsumable(entry)).map((entry) => catalog?.get(entry.id)?.cost || entry.price));
   const restored = new Set<number>();
   for (const gone of removed) {
-    if (gone.count <= 0 || isConsumable(gone)) continue;
-    const consumed = catalog ? trees.some((tree) => tree.has(gone.id)) : maxAddedPrice > (gone.price || 0);
+    if (gone.count <= 0 || isConsumable(gone) || bootsKept(gone) || catalog?.get(gone.id)?.gift || catalog?.get(gone.id)?.pet) continue;
+    const consumed = catalog ? trees.some((tree) => tree.has(gone.id) || tree.has(RECIPE_STAND_IN[gone.id])) : maxAddedPrice > (gone.price || 0);
     if (consumed) continue;
     for (let index = 0; index < gone.count; index += 1) {
       const lastIndex = record.purchases.findLastIndex((entry) => entry.itemId === gone.id);
@@ -255,7 +273,8 @@ function diffInventory(session: Session, snapshot: LiveGameSnapshot, catalog: Ca
     }
   }
   for (const entry of added) {
-    if (restored.has(entry.id)) continue;
+    if (restored.has(entry.id) || catalog?.get(entry.id)?.gift) continue;
+    if (bootsKept(entry) && record.purchases.some((purchase) => purchase.itemId === entry.id && purchase.kind === "bought")) continue;
     for (let index = 0; index < entry.count; index += 1) record.purchases.push({ time, itemId: entry.id, item: entry.name, kind: "bought" });
     if (entry.count > 0 && isCompleted(entry, catalog) && !record.completedItemOrder.includes(entry.name)) {
       record.completedItemOrder.push(entry.name);
@@ -308,7 +327,10 @@ function trackStats(session: Session, snapshot: LiveGameSnapshot) {
   const time = snapshot.game.time;
   if (record.csAt10 === null && session.lastTime < 600 && time >= 600 && time - session.lastTime <= 90) {
     const span = time - session.lastTime;
-    record.csAt10 = span <= 5 ? active.cs : Math.round(session.lastCs + (active.cs - session.lastCs) * (600 - session.lastTime) / span);
+    const [from, to] = [csRange(session.lastCs), csRange(active.cs)];
+    const between = from.mid + (to.mid - from.mid) * (600 - session.lastTime) / span;
+    // Riot's feed counts in steps of 10; a value worked out between two readings is stored as such a step too.
+    record.csAt10 = span <= 5 ? active.cs : from.coarse && to.coarse ? Math.floor(between / 10) * 10 : Math.round(between);
   }
   // The feed dropped (page closed, client hiccup): purchases and deaths in that stretch were not seen.
   if (time - session.lastTime > FEED_GAP_SECONDS) record.partial = true;
@@ -317,7 +339,7 @@ function trackStats(session: Session, snapshot: LiveGameSnapshot) {
   record.durationSeconds = Math.max(record.durationSeconds, Math.round(time));
   record.position = active.position || record.position;
   record.modeLabel = snapshot.game.modeLabel;
-  record.laneOpponent = snapshot.laneOpponent?.champion || record.laneOpponent;
+  record.laneOpponent = laneOpponentOf(snapshot) || record.laneOpponent;
   record.allies = snapshot.allies.map((player) => player.champion);
   record.enemies = snapshot.enemies.map((player) => player.champion);
   record.final = { kills: active.kills, deaths: active.deaths, assists: active.assists, cs: active.cs, level: active.level, items: itemNames(active.items) };
@@ -334,7 +356,9 @@ export function evaluateFocus(focus: PlayerFocus | null, record: GameRecord): Ga
   if (!metric || metric.kind === "none") return { title: focus.title, met: null, detail: "No automatic metric; judge this one in review." };
   if (metric.kind === "csAt10") {
     if (record.csAt10 === null) return { title: focus.title, met: null, detail: "CS@10 was not captured this game." };
-    return { title: focus.title, met: record.csAt10 >= metric.target, detail: `CS@10 ${record.csAt10} (target ${metric.target}+).` };
+    // A reading of 70 means 70-79: a target inside that range is neither met nor missed.
+    const call = csTargetCall(record.csAt10, metric.target);
+    return { title: focus.title, met: call === "unclear" ? null : call === "met", detail: `CS@10 ${csText(record.csAt10)} (target ${metric.target}+)${call === "unclear" ? ": too close to call" : ""}.` };
   }
   if (metric.kind === "deathsBefore10") {
     const early = record.deaths.filter((death) => death.time < 600).length;
@@ -400,6 +424,7 @@ async function processSnapshot(snapshot: LiveGameSnapshot) {
     important = true;
   }
   state.activeKey = key;
+  if (session.finalized) return;
   session.roster = rosterOf(snapshot);
   important = diffInventory(session, snapshot, catalog) || important;
   important = trackDeath(session, snapshot) || important;

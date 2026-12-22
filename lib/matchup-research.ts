@@ -1,25 +1,22 @@
-import { readdir } from "node:fs/promises";
 import path from "node:path";
 
 import { aiModelLabel, aiProvider, runAiJson } from "@/lib/ai-runner";
 import { championEntry, loadChampionIndex, type ChampionIndex } from "@/lib/champion-data";
 import { CodexRunError, type CodexJsonOptions } from "@/lib/codex-runner";
 import { getItemCatalog } from "@/lib/live-game";
-import { championKey, memoryRoot, readJson, safeId, writeJsonAtomic } from "@/lib/memory-store";
+import { championKey, memoryRoot, safeId } from "@/lib/memory-store";
 import { isMetaRole, majorMinor, type MetaRole } from "@/lib/meta-builds";
+import { displayText, sameChampion, sitePatch, webSources, type ResearchSource } from "@/lib/research-answer";
+import { createResearchStore, type ResearchPriority } from "@/lib/research-queue";
 
 // Web research of a champion's lane matchups (its win rate against each lane opponent) on the current patch, the pick
 // helper's matchup data (lib/pick-advisor.ts). Same shape as lib/build-research.ts: one AI call with web search per
-// champion + role per patch, validated against Riot's champion list before it is stored, one research at a time.
+// champion + role per patch, validated against Riot's champion list before it is stored, queued by
+// lib/research-queue.ts.
 
 const MODEL = process.env.RIFT_LENS_RESEARCH_MODEL || process.env.RIFT_LENS_AI_MODEL || "gpt-6-sol";
 const TIMEOUT_MS = 300_000;
-const BACKOFF_MS = 30 * 60_000;
-const MAX_FAILURES_PER_PATCH = 3;
 const MIN_MATCHUPS = 5;
-const dir = () => path.join(memoryRoot(), "matchup-research");
-const file = (champion: string, role: MetaRole) => path.join(dir(), `${safeId(championKey(champion))}-${role.toLowerCase()}.json`);
-const keyOf = (champion: string, role: MetaRole) => `${championKey(champion)}-${role}`;
 const cacheRoot = () => path.join(memoryRoot(), "ai-cache", "live");
 const schemaPath = () => path.join(process.cwd(), "lib", "matchup-research-schema.json");
 
@@ -35,13 +32,12 @@ export type StoredMatchups = {
   sample: string;
   overallWinRate: number | null;
   matchups: Matchup[];
-  sources: Array<{ url: string; site: string; read: string }>;
+  sources: ResearchSource[];
   notes: string;
   model: string;
   durationMs: number;
   dropped: string[];
 };
-export type MatchupJobState = "researching" | "queued" | "failed";
 
 const ROLE_WORDS: Record<MetaRole, string> = { TOP: "top lane", JUNGLE: "jungle", MIDDLE: "mid lane", BOTTOM: "ADC (bot lane)", UTILITY: "support" };
 /** Who a role's lane matchups are against: the bot lane is a 2v2, so both enemy bot laners count there. */
@@ -73,10 +69,11 @@ export function matchupPrompt(champion: string, role: MetaRole, version: string)
 
 export type ValidatedMatchups = { ok: true; entry: Omit<StoredMatchups, "researchedAt" | "researchedOn" | "model" | "durationMs"> } | { ok: false; reason: string };
 
-/** Checks an answer against Riot's champion list: unknown names and impossible win rates are dropped, duplicates merged. */
+/** Checks an answer against Riot's champion list: unknown names, impossible win rates and opponents from another lane are dropped, duplicates merged. */
 export function validateMatchups(raw: unknown, champion: string, role: MetaRole, index: ChampionIndex): ValidatedMatchups {
-  const answer = raw as Partial<{ patch: string; sample: string; overallWinRate: number | null; matchups: Array<Partial<Matchup>>; sources: StoredMatchups["sources"]; notes: string }> | null;
+  const answer = raw as Partial<{ champion: string; patch: string; sample: string; overallWinRate: number | null; matchups: Array<Partial<Matchup>>; sources: unknown; notes: string }> | null;
   if (!answer || !Array.isArray(answer.matchups)) return { ok: false, reason: "The answer had no matchup list." };
+  if (!sameChampion(answer.champion, champion)) return { ok: false, reason: `The research answered for "${displayText(answer.champion, 40) || "?"}", not ${champion}.` };
   const rate = (value: unknown) => typeof value === "number" && value >= 25 && value <= 75 ? Math.round(value * 100) / 100 : null;
   const dropped: string[] = [];
   const seen = new Set<string>();
@@ -85,8 +82,8 @@ export function validateMatchups(raw: unknown, champion: string, role: MetaRole,
     const entry = championEntry(index, String(row?.opponent || ""));
     const opponentRole = row?.opponentRole;
     const winRate = rate(row?.winRate);
-    if (!entry || !isMetaRole(opponentRole) || winRate === null || championKey(entry.name) === championKey(champion)) {
-      dropped.push(`${String(row?.opponent || "?")} (${!entry ? "unknown champion" : winRate === null ? "win rate out of range" : "bad role"})`);
+    if (!entry || !isMetaRole(opponentRole) || !LANE_OPPONENTS[role].includes(opponentRole) || winRate === null || championKey(entry.name) === championKey(champion)) {
+      dropped.push(`${displayText(row?.opponent, 40) || "?"} (${!entry ? "unknown champion" : winRate === null ? "win rate out of range" : "bad role"})`);
       continue;
     }
     const id = `${entry.name}:${opponentRole}`;
@@ -95,68 +92,27 @@ export function validateMatchups(raw: unknown, champion: string, role: MetaRole,
     const games = typeof row.games === "number" && row.games > 0 ? Math.round(row.games) : null;
     matchups.push({ opponent: entry.name, opponentRole, winRate, games });
   }
-  const sources = (Array.isArray(answer.sources) ? answer.sources : []).filter((source) => typeof source?.url === "string" && /^https?:\/\//.test(source.url));
+  const sources = webSources(answer.sources);
   if (matchups.length < MIN_MATCHUPS) return { ok: false, reason: `Only ${matchups.length} usable matchups (need ${MIN_MATCHUPS}).` };
   if (!sources.length) return { ok: false, reason: "The answer cited no sources." };
   return {
     ok: true,
     entry: {
-      version: 1, champion, role, patch: String(answer.patch || "").slice(0, 10), sample: String(answer.sample || "").slice(0, 120),
-      overallWinRate: rate(answer.overallWinRate), matchups, sources: sources.slice(0, 6), notes: String(answer.notes || "").slice(0, 400), dropped,
+      version: 1, champion, role, patch: sitePatch(answer.patch) || displayText(answer.patch, 10) || "", sample: displayText(answer.sample, 120) || "",
+      overallWinRate: rate(answer.overallWinRate), matchups, sources, notes: displayText(answer.notes, 400) || "", dropped,
     },
   };
 }
 
 // ---------------------------------------------------------------------------
-// Storage (memory mirror of <memory>/matchup-research) and a one-at-a-time queue
+// The research call and its storage
 // ---------------------------------------------------------------------------
 
-type State = {
-  stored: Map<string, StoredMatchups>;
-  loading: Promise<void> | null;
-  queue: Array<{ champion: string; role: MetaRole }>;
-  running: string | null;
-  failures: Map<string, { at: number; count: number; patch: string; reason: string }>;
-};
-const state: State = ((globalThis as { __riftLensMatchupsV1?: State }).__riftLensMatchupsV1 ??= {
-  stored: new Map(), loading: null, queue: [], running: null, failures: new Map(),
-});
-
-async function load() {
-  const loaded = new Map<string, StoredMatchups>();
-  const names = await readdir(dir()).catch(() => [] as string[]);
-  for (const name of names.filter((entry) => entry.endsWith(".json"))) {
-    const entry = await readJson<StoredMatchups>(path.join(dir(), name));
-    if (entry?.version === 1 && isMetaRole(entry.role) && Array.isArray(entry.matchups)) loaded.set(keyOf(entry.champion, entry.role), entry);
-  }
-  state.stored = loaded;
-}
-
-export function ensureMatchupsLoaded() {
-  state.loading ??= load().catch(() => { state.loading = null; });
-  return state.loading;
-}
-
-export const storedMatchups = (champion: string, role: MetaRole) => state.stored.get(keyOf(champion, role)) || null;
-
-/** Fresh = researched on this patch's Data Dragon version (major.minor). */
-const fresh = (entry: StoredMatchups | null, version: string) => Boolean(entry && majorMinor(entry.researchedOn) === majorMinor(version));
-
-export function matchupJobState(champion: string, role: MetaRole, version: string): MatchupJobState | "fresh" | "stale" | "missing" {
-  const key = keyOf(champion, role);
-  if (state.running === key) return "researching";
-  if (state.queue.some((entry) => keyOf(entry.champion, entry.role) === key)) return "queued";
-  const entry = storedMatchups(champion, role);
-  if (fresh(entry, version)) return "fresh";
-  const failure = state.failures.get(key);
-  if (failure && failure.patch === majorMinor(version)) return entry ? "stale" : "failed";
-  return entry ? "stale" : "missing";
-}
-
-async function runOne(champion: string, role: MetaRole) {
+async function research({ champion, role }: { champion: string; role: MetaRole }): Promise<StoredMatchups> {
   const catalog = await getItemCatalog();
-  if (catalog.fallback) throw new CodexRunError("Riot data is unavailable right now.");
   const index = await loadChampionIndex(catalog.version);
+  // Without Riot's champion list every opponent would be "unknown" and a paid answer thrown away.
+  if (catalog.fallback || !index.size) throw new CodexRunError("Riot data is unavailable right now.", "", "data");
   const provider = await aiProvider();
   const started = Date.now();
   const options: CodexJsonOptions = {
@@ -169,37 +125,20 @@ async function runOne(champion: string, role: MetaRole) {
   const entry: StoredMatchups = {
     ...checked.entry, researchedAt: new Date().toISOString(), researchedOn: catalog.version, model: aiModelLabel(provider, MODEL, "medium"), durationMs: Date.now() - started,
   };
-  await writeJsonAtomic(file(champion, role), entry);
-  state.stored.set(keyOf(champion, role), entry);
   console.info(`[rift-lens] matchups researched for ${champion} ${role}: ${entry.matchups.length} opponents, patch ${entry.patch}`);
+  return entry;
 }
 
-function pump() {
-  if (state.running) return;
-  const next = state.queue.shift();
-  if (!next) return;
-  const key = keyOf(next.champion, next.role);
-  state.running = key;
-  void runOne(next.champion, next.role)
-    .then(() => state.failures.delete(key))
-    .catch(async (error: unknown) => {
-      const catalog = await getItemCatalog().catch(() => null);
-      const patch = majorMinor(catalog?.version) || "";
-      const previous = state.failures.get(key);
-      const reason = error instanceof Error ? error.message : "Research failed.";
-      state.failures.set(key, { at: Date.now(), count: previous?.patch === patch ? previous.count + 1 : 1, patch, reason });
-      console.warn(`[rift-lens] matchup research failed for ${next.champion} ${next.role}: ${reason}`);
-    })
-    .finally(() => { state.running = null; pump(); });
-}
+const store = createResearchStore<StoredMatchups, { champion: string; role: MetaRole }>({
+  kind: "matchup-research",
+  dir: () => path.join(memoryRoot(), "matchup-research"),
+  keyOf: ({ champion, role }) => `${safeId(championKey(champion))}-${role.toLowerCase()}`,
+  targetOf: (entry) => entry.version === 1 && entry.champion && isMetaRole(entry.role) && Array.isArray(entry.matchups) ? { champion: entry.champion, role: entry.role } : null,
+  research,
+});
 
-/** Queues a research unless this patch's data exists, it is already queued, or it failed recently / too often. Never waits. */
-export function requestMatchups(champion: string, role: MetaRole, version: string) {
-  const key = keyOf(champion, role);
-  if (state.running === key || state.queue.some((entry) => keyOf(entry.champion, entry.role) === key)) return;
-  if (fresh(storedMatchups(champion, role), version)) return;
-  const failure = state.failures.get(key);
-  if (failure && failure.patch === majorMinor(version) && (failure.count >= MAX_FAILURES_PER_PATCH || Date.now() - failure.at < BACKOFF_MS)) return;
-  state.queue.push({ champion, role });
-  pump();
-}
+export const ensureMatchupsLoaded = store.ensureLoaded;
+export const storedMatchups = (champion: string, role: MetaRole) => store.get({ champion, role });
+export const matchupJobState = (champion: string, role: MetaRole, version: string) => store.state({ champion, role }, version);
+/** Queues a research unless this patch's data exists. Never waits. */
+export const requestMatchups = (champion: string, role: MetaRole, version: string, priority?: ResearchPriority) => store.request({ champion, role }, version, priority);

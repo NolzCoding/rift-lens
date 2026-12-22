@@ -6,7 +6,7 @@ import { Radio, TriangleAlert } from "lucide-react";
 import { AlertLog, AlertToasts, type AlertEntry } from "@/components/live/alerts";
 import { BuildPanel } from "@/components/live/build-panel";
 import { BuyCard } from "@/components/live/buy-card";
-import { JunglePlanCard } from "@/components/live/jungle-plan-card";
+import { JungleStepBar } from "@/components/live/jungle-plan-card";
 import { AskBox, CoachCard, type AskProps } from "@/components/live/coach-card";
 import { CommandBar, VitalsAndStats } from "@/components/live/command-bar";
 import { DeathView, LastDeathNote } from "@/components/live/death-coach";
@@ -31,6 +31,7 @@ import { useLiveHelp, type HelpSlot } from "@/components/live/use-live-help";
 import { useLiveSettings, useVoice } from "@/components/live/use-live-settings";
 import { deriveAlerts } from "@/lib/live-alerts";
 import { coachVerdicts, trackCoach, type CoachTrack, type RecentAlert } from "@/lib/live-coach";
+import { LIVE_TIMEOUT_MS, missedPoll } from "@/lib/live-connection";
 import { getLiveFixture, getLiveFixtureHelp, getLiveFixturePrev, type LiveFixtureName } from "@/lib/live-fixtures";
 import type { LiveDeathMoment, LiveGameResponse, LiveGameSnapshot, LiveHelpEnvelope } from "@/lib/types";
 
@@ -50,6 +51,8 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
   const [toasts, setToasts] = useState<AlertEntry[]>([]);
   const [alertLog, setAlertLog] = useState<AlertEntry[]>([]);
   const [deaths, setDeaths] = useState<LiveDeathMoment[]>([]);
+  /** The game that just ended: League closes its feed seconds after the result, the takeaways stay until the next game. */
+  const [finished, setFinished] = useState<LiveGameSnapshot | null>(null);
   const [dismissedDeath, setDismissedDeath] = useState<number | null>(null);
   const [checkpoint, setCheckpoint] = useState<FocusCheckpoint>(null);
   /** Canned AI answer for /live?mock=…&ai=1|stale — never calls a model. */
@@ -67,6 +70,8 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
   const prevRef = useRef<LiveGameSnapshot | null>(null);
   const trackRef = useRef<CoachTrack | null>(null);
   const gameRef = useRef<string | null>(null);
+  const pollingRef = useRef(false);
+  const missesRef = useRef(0);
   const firedRef = useRef(new Set<string>());
   const autoRequested = useRef(new Set<string>());
   const catalogRef = useRef(catalog);
@@ -85,7 +90,7 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
       prevRef.current = null;
       trackRef.current = null;
       firedRef.current = new Set();
-      setToasts([]); setAlertLog([]); setDeaths([]); setCheckpoint(null); setDismissedDeath(null);
+      setToasts([]); setAlertLog([]); setDeaths([]); setCheckpoint(null); setDismissedDeath(null); setFinished(null);
       resetManual(); resetDeath(); resetPlan();
     }
     const prev = prevRef.current;
@@ -115,25 +120,32 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
   }, [resetManual, resetDeath, resetPlan]);
 
   const poll = useCallback(async () => {
+    // One poll at a time: a slow answer arriving after a newer one put older data back on the screen.
+    if (pollingRef.current) return;
+    pollingRef.current = true;
+    // A lagging League client misses polls mid-game: the last state stays up as "Reconnecting" for a few of them.
+    const missed = (gone: boolean, why: string) => {
+      missesRef.current += 1;
+      setReason(why);
+      if (prevRef.current && !missedPoll({ misses: missesRef.current, gone, ended: Boolean(prevRef.current.gameResult) }).leave) { setConnection("error"); return; }
+      if (prevRef.current?.gameResult) setFinished(prevRef.current);
+      setSnapshot(null);
+      setConnection(gone ? "offline" : "error");
+    };
     try {
-      const response = await fetch("/api/live-game", { cache: "no-store" });
+      const response = await fetch("/api/live-game", { cache: "no-store", signal: AbortSignal.timeout(LIVE_TIMEOUT_MS) });
       const data = await response.json() as LiveGameResponse;
       if (!mounted.current) return;
       setLastCheck(new Date());
       if (data.status === "live") {
+        missesRef.current = 0;
         ingest(data);
         setConnection("live");
         setReason("");
-      } else {
-        setSnapshot(null);
-        setConnection("offline");
-        setReason(data.reason);
-      }
+      } else missed(true, data.reason);
     } catch (error) {
-      if (!mounted.current) return;
-      setConnection("error");
-      setReason(error instanceof Error ? error.message : "Rift Lens could not reach its local route.");
-    }
+      if (mounted.current) missed(false, error instanceof Error && error.name !== "TimeoutError" ? error.message : "Rift Lens could not reach its local server. Is its window still open?");
+    } finally { pollingRef.current = false; }
   }, [ingest]);
 
   useEffect(() => {
@@ -205,7 +217,8 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
     .sort((left, right) => (right.receivedAt ?? Date.parse(right.envelope!.generatedAt)) - (left.receivedAt ?? Date.parse(left.envelope!.generatedAt)))[0]?.envelope ?? null;
   const { read: aiRead, live: aiLive } = useAiRead(buildHelp, snapshot);
 
-  if (!snapshot) return <EmptyState connection={connection} reason={reason} onRetry={() => void poll()} settings={<SettingsMenu settings={settings} onChange={updateSettings} />} champSelect={<ChampSelectPanel />} />;
+  if (!snapshot) return <EmptyState connection={connection} reason={reason} onRetry={() => void poll()} settings={<SettingsMenu settings={settings} onChange={updateSettings} />} champSelect={<ChampSelectPanel />}
+    lastGame={finished && <GameOverView snapshot={finished} verdicts={coachVerdicts(prevSnapshot, finished, coachTrack)} />} />;
 
   const moment = snapshot.deathMoment;
   const deathKey = moment ? `${snapshot.gameId}:${moment.diedAt}` : null;
@@ -253,6 +266,7 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
         ) : (
           <>
             <NowRow snapshot={snapshot} receivedAt={receivedAt} mock={Boolean(mock)} alerts={recentAlerts} aiSummary={aiSummary} />
+            {snapshot.junglePlan?.plan && <JungleStepBar team={snapshot.junglePlan.team} plan={snapshot.junglePlan.plan} step={snapshot.junglePlan.step} version={snapshot.dataDragonVersion} />}
             <section className="live-cards">
               <BuyCard snapshot={snapshot} ai={aiLive} onEditBuild={openBuildEditor} />
               {view === "plan"
@@ -260,10 +274,6 @@ export function LiveGameDashboard({ mock = null }: { mock?: LiveFixtureName | nu
                 : <CoachCard verdicts={verdicts} aiLine={coachSays} ask={ask} />}
             </section>
             {view === "plan" && <section className="live-ask-row"><AskBox {...ask} /></section>}
-            {snapshot.junglePlan?.plan && (
-              <JunglePlanCard champion={snapshot.junglePlan.champion} mode={snapshot.junglePlan.mode} team={snapshot.junglePlan.team} plan={snapshot.junglePlan.plan}
-                step={snapshot.junglePlan.step ?? undefined} version={snapshot.dataDragonVersion} />
-            )}
           </>
         )}
       </div>

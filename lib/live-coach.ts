@@ -53,6 +53,10 @@ const FRESH_ITEM_SECONDS = 150;
 const RICH_DEATH_SECONDS = 300;
 
 const ROLE_SUPPORT = /support|utility/i;
+const isSupport = (player: Pick<LivePlayer, "position">) => ROLE_SUPPORT.test(player.position);
+const isJungler = (player: Pick<LivePlayer, "position">) => /jungle/i.test(player.position);
+/** Until about here you are still at the fountain: buying needs no recall. */
+const LEAVE_BASE_SECONDS = 60;
 
 export const formatGold = (gold: number) => Math.floor(gold).toLocaleString("en-US");
 export const clock = (seconds: number) => {
@@ -126,6 +130,23 @@ export function nextBuyCost(snap: LiveGameSnapshot): number {
   return cost > 0 ? cost : RICH_FALLBACK_GOLD;
 }
 
+/**
+ * Enough gold to be worth a recall: the next piece, once you hold the 1,000g the rest of the app warns about, or less
+ * when it finishes the item. A 300g component alone never is.
+ */
+function worthBack(snap: LiveGameSnapshot) {
+  const rec = snap.recommendations[0];
+  const gold = snap.activePlayer.currentGold;
+  const finishes = Boolean(rec && (!rec.nextStep || rec.nextStep.itemId === rec.itemId));
+  return gold >= nextBuyCost(snap) && (gold >= UNSPENT_DEATH_GOLD || finishes);
+}
+
+/** An item was added since the last poll: the player is at the shop. */
+function bought(before: string[], after: string[]) {
+  const left = [...before];
+  return after.some((name) => { const at = left.indexOf(name); if (at < 0) return true; left.splice(at, 1); return false; });
+}
+
 /** Fold one snapshot into the cross-poll memory. Returns a new object; never mutates. */
 export function trackCoach(track: CoachTrack | null, snap: LiveGameSnapshot): CoachTrack {
   const time = snap.game.time;
@@ -135,7 +156,7 @@ export function trackCoach(track: CoachTrack | null, snap: LiveGameSnapshot): Co
   if (!track || track.gameId !== snap.gameId) {
     return {
       gameId: snap.gameId, lastTime: time, inventory, completed: [],
-      richSince: !me.isDead && me.currentGold >= nextBuyCost(snap) ? time : null,
+      richSince: !me.isDead && worthBack(snap) ? time : null,
       deaths: snap.deathMoment ? [{ at: snap.deathMoment.diedAt, gold: snap.deathMoment.goldNow, killer: snap.deathMoment.killerChampion }] : [],
       alive,
     };
@@ -143,14 +164,15 @@ export function trackCoach(track: CoachTrack | null, snap: LiveGameSnapshot): Co
   const before = new Set(track.inventory);
   const pathItems = new Set((snap.buildPath?.steps ?? []).map((step) => step.item));
   const fresh = inventory.filter((name) => pathItems.has(name) && !before.has(name) && !track.completed.some((entry) => entry.item === name));
-  const rich = !me.isDead && me.currentGold >= nextBuyCost(snap);
+  const rich = !me.isDead && worthBack(snap);
   const moment = snap.deathMoment;
   return {
     gameId: track.gameId,
     lastTime: time,
     inventory,
     completed: [...track.completed, ...fresh.map((item) => ({ item, at: time }))],
-    richSince: rich ? track.richSince ?? time : null,
+    // Just shopped: gold left over starts counting again from here.
+    richSince: rich ? (bought(track.inventory, inventory) ? time : track.richSince ?? time) : null,
     deaths: moment && !track.deaths.some((death) => death.at === moment.diedAt)
       ? [...track.deaths, { at: moment.diedAt, gold: goldAtDeath(track.alive, moment), killer: moment.killerChampion }]
       : track.deaths,
@@ -174,9 +196,10 @@ function killerTail(enemy: LivePlayer | undefined) {
   return "stop trading into them";
 }
 
-/** "First completed item at 9:40 on average" from the slow-first-item issue's evidence, in seconds. */
+/** "First completed item at 9:40 on average over 5 Swiftplay games" from the slow-first-item issue's evidence, in seconds; null for the other ruleset. */
 function usualFirstItem(snap: LiveGameSnapshot): number | null {
   const evidence = snap.playerBrief?.issues.find((issue) => issue.id === "slow-first-item")?.evidence ?? "";
+  if (/swiftplay/i.test(evidence) !== isSwiftplay(snap)) return null;
   const match = /First completed item at (\d+):(\d{2})/i.exec(evidence);
   return match ? Number(match[1]) * 60 + Number(match[2]) : null;
 }
@@ -213,7 +236,7 @@ export function coachVerdicts(prev: LiveGameSnapshot | null, snap: LiveGameSnaps
   }
   const earlyIssue = issue("early-deaths");
   if (earlyIssue && time < 600 && me.deaths >= 2) {
-    add({ id: "deaths-early", tone: "fix", topic: "deaths", weight: 80, headline: `${me.deaths} deaths before 10:00 again`, detail: "Your usual pattern — play behind your support until 10:00." });
+    add({ id: "deaths-early", tone: "fix", topic: "deaths", weight: 80, headline: `${me.deaths} deaths before 10:00 again`, detail: `Your usual pattern — ${isJungler(me) ? "only gank fights you can win" : isSupport(me) ? "stay next to your carry" : me.position === "BOTTOM" ? "play behind your support" : "play near your tower"} until 10:00.` });
   } else if (me.deaths >= 3 && me.deaths > me.kills + 1) {
     add({ id: "deaths-many", tone: "fix", topic: "deaths", weight: 50 + me.deaths * 4, headline: `${me.deaths} deaths — play safer`, detail: "Stay behind your team; let the enemy come to you." });
   }
@@ -245,7 +268,7 @@ export function coachVerdicts(prev: LiveGameSnapshot | null, snap: LiveGameSnaps
     add({
       id: "gold-unspent", tone: "fix", topic: "gold", weight: 85,
       headline: `Back now — ${formatGold(me.currentGold)}g unspent`,
-      detail: nextName ? `You've had ${nextName} money for ${minutes} min.` : `Unspent for ${minutes} min — that gold isn't fighting.`,
+      detail: nextName ? `Enough for ${nextName}; unspent for ${minutes} min.` : `Unspent for ${minutes} min — that gold isn't fighting.`,
     });
   } else if (!me.isDead && me.currentGold >= Math.max(2500, nextCost * 2)) {
     add({ id: "gold-unspent", tone: "fix", topic: "gold", weight: 70, headline: `Back and spend — ${formatGold(me.currentGold)}g`, detail: "Unspent gold doesn't win fights." });
@@ -256,8 +279,9 @@ export function coachVerdicts(prev: LiveGameSnapshot | null, snap: LiveGameSnaps
     // Riot's CS feed moves in steps of 10: gaps under CS_GAP_MIN are noise and never judged; bigger ones read "~N".
     const lane = csGap(me.cs, opp.cs);
     const rel = lane.gap / Math.max(opp.cs, 20);
-    if (lane.call === "behind" && rel <= -0.1) {
-      add({ id: "cs-behind", tone: "fix", topic: "cs", weight: 60 + Math.min(25, lane.approx / 2), headline: `~${lane.approx} CS behind ${opp.champion}`, detail: "Last-hit first; trade only when the wave is safe." });
+    if (isSupport(me)) { /* Supports leave the farm to their carry. */ }
+    else if (lane.call === "behind" && rel <= -0.1) {
+      add({ id: "cs-behind", tone: "fix", topic: "cs", weight: 60 + Math.min(25, lane.approx / 2), headline: `~${lane.approx} CS behind ${opp.champion}`, detail: isJungler(me) ? "Clear your next camps before another gank." : "Last-hit first; trade only when the wave is safe." });
     } else if (lane.call === "ahead" && rel >= 0.1) {
       add({ id: "cs-ahead", tone: "good", topic: "cs", weight: 55 + Math.min(25, lane.approx / 2), headline: `Clearly ahead on farm vs ${opp.champion}`, detail: `~${lane.approx} CS up — that gold is your next item.` });
     }
@@ -286,7 +310,9 @@ export function coachVerdicts(prev: LiveGameSnapshot | null, snap: LiveGameSnaps
   const latest = memory.completed[memory.completed.length - 1];
   if (latest && time - latest.at <= FRESH_ITEM_SECONDS) {
     const usual = usualFirstItem(snap);
-    const first = memory.completed.length === 1 && !steps.some((step) => step.status === "owned" && step.cost >= 2000 && step.item !== latest.item);
+    // Boots and components on the path are not the "first item" the usual time is about.
+    const legendary = (name: string) => steps.some((step) => step.item === name && step.cost >= 2000);
+    const first = legendary(latest.item) && memory.completed.filter((entry) => legendary(entry.item)).length === 1 && !steps.some((step) => step.status === "owned" && step.cost >= 2000 && step.item !== latest.item);
     const nextStep = steps.find((step) => step.status !== "owned" && step.item !== latest.item);
     if (first && usual !== null && latest.at < usual - 30) {
       add({ id: "item-fast", tone: "good", topic: "item", weight: 78, headline: `${latest.item} ${clock(usual - latest.at)} faster than usual`, detail: `Your usual first item lands at ${clock(usual)}.` });
@@ -295,8 +321,8 @@ export function coachVerdicts(prev: LiveGameSnapshot | null, snap: LiveGameSnaps
     }
   }
   const legendaryOwned = steps.some((step) => step.status === "owned" && step.cost >= 2000);
-  if (issue("slow-first-item") && !legendaryOwned && time >= (swift ? 660 : 900)) {
-    add({ id: "item-slow", tone: "fix", topic: "item", weight: 66, headline: `No item yet at ${clock(time)} — again`, detail: "Back on your next safe wave and finish it." });
+  if (issue("slow-first-item") && !isSupport(me) && !legendaryOwned && time >= (swift ? 660 : 900)) {
+    add({ id: "item-slow", tone: "fix", topic: "item", weight: 66, headline: `No item yet at ${clock(time)} — again`, detail: isJungler(me) ? "Back after this camp and finish it." : "Back on your next safe wave and finish it." });
   }
 
   // --- The player's focus (from replay review) -----------------------------
@@ -399,7 +425,7 @@ export function nowCall(snap: LiveGameSnapshot, options: { time?: number; alerts
   if (soon) {
     const label = shortLabel(soon.objective.label);
     if (holding) return { tone: "go", source: "buy", text: spendFirst(`${label} in ${Math.ceil(soon.remaining!)}s`) };
-    return { tone: "soon", source: "objective", text: `${label} in ${Math.ceil(soon.remaining!)}s — shove and move up` };
+    return { tone: "soon", source: "objective", text: `${label} in ${Math.ceil(soon.remaining!)}s — ${isJungler(me) ? "clear a camp nearby" : "shove"} and move up` };
   }
   const upSmall = objectives.find((entry) => entry.remaining === 0);
   if (upSmall) return { tone: "go", source: "objective", text: `${shortLabel(upSmall.objective.label)} is up — take it if it's safe` };
@@ -407,11 +433,12 @@ export function nowCall(snap: LiveGameSnapshot, options: { time?: number; alerts
   const rec = snap.recommendations[0];
   const step = rec?.nextStep;
   if (step?.affordable || (rec && !step && rec.cost > 0 && me.currentGold >= rec.cost)) {
-    return { tone: "go", source: "buy", text: `You can buy ${step?.item ?? rec.item} — back on a safe wave` };
+    const item = step?.item ?? rec.item;
+    return { tone: "go", source: "buy", text: time < LEAVE_BASE_SECONDS ? `Buy ${item} before you leave base` : `You can buy ${item} — back ${isJungler(me) ? "after this camp" : "on a safe wave"}` };
   }
   const next = nextObjectives(snap, time, 1)[0];
   const remaining = next ? objectiveRemaining(next, time) : null;
   if (next && remaining !== null && remaining <= 180) return { tone: "calm", source: "default", text: `Farm safely — ${shortLabel(next.label)} in ${clock(remaining)}` };
   const threat = [...snap.enemies].sort((a, b) => b.threatScore - a.threatScore)[0];
-  return { tone: "calm", source: "default", text: threat && (threat.threat === "critical" || threat.threat === "high") ? `Farm safely and track ${threat.champion}` : "Farm safely and keep your wave healthy" };
+  return { tone: "calm", source: "default", text: threat && (threat.threat === "critical" || threat.threat === "high") ? `Farm safely and track ${threat.champion}` : isJungler(me) ? "Keep clearing camps and look for a safe gank" : "Farm safely and keep your wave healthy" };
 }

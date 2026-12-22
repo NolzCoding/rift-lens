@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { ensureResearchLoaded, researchOverview } from "@/lib/build-research";
 import { profileImports } from "@/lib/item-set-import";
 import { findItem, getItemCatalog } from "@/lib/live-game";
+import { refuseForeign } from "@/lib/local-request";
 import { readSettings, type ProfileSettings } from "@/lib/memory-store";
 import { getProfile, rebuildProfileWithHistory, saveSettings } from "@/lib/player-profile";
 import type { PlayerFocus } from "@/lib/types";
@@ -77,13 +78,17 @@ async function payload() {
   return { profile, settings, ...extras, research };
 }
 
-export async function GET() {
+export async function GET(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   try { return NextResponse.json(await payload(), { headers }); } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Profile could not be loaded." }, { status: 500, headers });
   }
 }
 
 export async function PATCH(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   let body: Record<string, unknown>;
   try { body = await request.json() as Record<string, unknown>; } catch { return NextResponse.json({ error: "Invalid JSON." }, { status: 400, headers }); }
   if (!body || typeof body !== "object") return NextResponse.json({ error: "Invalid profile update." }, { status: 400, headers });
@@ -118,6 +123,8 @@ export async function PATCH(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   let body: { action?: unknown };
   try { body = await request.json() as { action?: unknown }; } catch { return NextResponse.json({ error: "Invalid JSON." }, { status: 400, headers }); }
   if (body?.action !== "rebuild") return NextResponse.json({ error: "Unknown action." }, { status: 400, headers });

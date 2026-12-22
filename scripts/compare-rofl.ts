@@ -13,6 +13,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
+import { csRange } from "@/lib/live-coach";
 import { memoryRoot } from "@/lib/memory-store";
 import type { GameRecord, ReplayAnalysis } from "@/lib/types";
 
@@ -76,7 +77,9 @@ function compare(analysis: Analysis, player: AnalysisPlayer, record: GameRecord)
   diff("deaths", player.deaths, record.final.deaths);
   diff("deaths recorded (record.deaths[])", player.deaths, record.deaths.length);
   diff("assists", player.assists, record.final.assists);
-  if (Math.abs(player.cs - record.final.cs) > 3) mismatches.push(`cs: replay ${player.cs} vs recorder ${record.final.cs}`);
+  // The live feed counts CS in steps of 10: 60 stands for 60-69 (3 more for last hits after the final sample).
+  const recorded = csRange(record.final.cs);
+  if (player.cs < recorded.low || player.cs > recorded.high + 3) mismatches.push(`cs: replay ${player.cs} vs recorder ${record.final.cs}`);
   diff("level", player.level ?? record.final.level, record.final.level);
   const replayItems = player.items.filter((name) => name && !TRINKETS.test(name)).map(key).sort();
   const recordItems = record.final.items.filter((name) => !TRINKETS.test(name)).map(key).sort();

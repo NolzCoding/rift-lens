@@ -2,6 +2,7 @@ import { mkdir, readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
 
+import { refuseForeign } from "@/lib/local-request";
 import { replayApi } from "@/lib/replay-api";
 
 export const runtime = "nodejs";
@@ -69,6 +70,8 @@ function setupResponse() {
 }
 
 export async function POST(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   const input = await request.json().catch(() => null) as {
     timestamp?: unknown;
     before?: unknown;
@@ -160,6 +163,8 @@ export async function POST(request: Request) {
 }
 
 export async function GET(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   const name = new URL(request.url).searchParams.get("name") ?? "";
   if (!name || path.basename(name) !== name || path.extname(name).toLowerCase() !== ".webm") {
     return NextResponse.json({ error: "Invalid clip name." }, { status: 400 });

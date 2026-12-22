@@ -1,8 +1,8 @@
-// Dev-only snapshots for /live?mock=pregame|mid|dead|over. Not used by the live poller.
+// Dev-only snapshots for /live?mock=pregame|jungle|mid|dead|over. Not used by the live poller.
 import type { EnemyProfileSummary, EstimatedStats } from "@/lib/enemy-stats";
 import type { LiveBuildPath, LiveGameSnapshot, LiveHelpEnvelope, LiveItem, LivePlayer, LiveRecommendation, PlayerBrief } from "@/lib/types";
 
-export const LIVE_FIXTURE_NAMES = ["pregame", "mid", "dead", "over"] as const;
+export const LIVE_FIXTURE_NAMES = ["pregame", "jungle", "mid", "dead", "over"] as const;
 export type LiveFixtureName = (typeof LIVE_FIXTURE_NAMES)[number];
 
 export function isLiveFixtureName(value: unknown): value is LiveFixtureName {
@@ -189,6 +189,27 @@ function pregame(): LiveGameSnapshot {
   };
 }
 
+/** The pregame roster two minutes in, the player jungling: the opening plan on its first clear. */
+function jungle(): LiveGameSnapshot {
+  const snap = pregame();
+  return {
+    ...snap, game: { ...snap.game, time: 130, mode: "SWIFTPLAY", modeLabel: "Swiftplay" },
+    activePlayer: { ...snap.activePlayer, position: "JUNGLE", roles: ["Fighter", "Tank"], level: 3, summonerSpells: ["Flash", "Smite"] },
+    junglePlan: {
+      champion: snap.activePlayer.champion, mode: "swiftplay", team: "ORDER", step: "clear",
+      plan: {
+        version: 1, champion: snap.activePlayer.champion, mode: "swiftplay", researchedAt: "2026-12-20T10:00:00.000Z", researchedOn: snap.dataDragonVersion, patch: "16.24", modeSpecific: false,
+        start: { items: [{ id: 1102, name: "Gustwalker Hatchling" }, { id: 2003, name: "Health Potion" }], note: "Move speed in brush for ganks." },
+        clear: [{ camp: "Blue Sentinel", note: "Smite here" }, { camp: "Gromp", note: null }, { camp: "Murk Wolves", note: null }, { camp: "Raptors", note: null }, { camp: "Red Brambleback", note: null }, { camp: "Krugs", note: null }],
+        afterClear: { time: 195, note: "Take the Scuttle Crab, or gank the nearest pushed-up lane." },
+        firstBack: { time: 240, gold: 1100, buy: [{ id: 1001, name: "Boots" }], note: "Boots first, then a piece of your first item." },
+        secondClear: { side: "top", note: "Clear toward the lane you want to gank next." },
+        tips: ["Clear toward the lane you want to gank."], sources: [{ url: "https://example.com/", site: "Example", read: "fixture" }], notes: "", model: "fixture", durationMs: 0, dropped: [],
+      },
+    },
+  };
+}
+
 /** Caitlyn bot on an imported Mobalytics build: Noonquiver + boots owned, Hexoptics C44 next. */
 function caitlyn(time: number): LiveGameSnapshot {
   const snap = base(time);
@@ -281,7 +302,7 @@ function dead(): LiveGameSnapshot {
 }
 
 export function getLiveFixture(name: LiveFixtureName): LiveGameSnapshot {
-  return name === "pregame" ? pregame() : name === "dead" ? dead() : name === "over" ? over() : caitlyn(520);
+  return name === "pregame" ? pregame() : name === "jungle" ? jungle() : name === "dead" ? dead() : name === "over" ? over() : caitlyn(520);
 }
 
 /** Previous poll for a fixture, so mock mode can show diff-based alerts (level-ups, completed items). */

@@ -48,8 +48,13 @@ export function matchRecordedGame(records: GameRecord[], query: RecordQuery): { 
 
 /** `isFinished` = a completed item or upgraded boots (by item id, from the catalog). */
 export function recordedTimeline(record: GameRecord, matchedBy: RecordedTimeline["matchedBy"], others: GameRecord[], isFinished: (itemId: number) => boolean): RecordedTimeline {
-  const sameChampion = others.filter((entry) => entry.id !== record.id && championKey(entry.champion) === championKey(record.champion) && entry.csAt10 != null && !entry.partial && !entry.remake);
+  // Swiftplay and normal games have different farm and gold, so only games of the same kind are averaged.
+  const swiftplay = (entry: GameRecord) => /swift/i.test(entry.mode);
+  const sameChampion = others.filter((entry) => entry.id !== record.id && swiftplay(entry) === swiftplay(record) && championKey(entry.champion) === championKey(record.champion) && entry.csAt10 != null && !entry.partial && !entry.remake);
   const average = sameChampion.length ? Math.round(sameChampion.reduce((sum, entry) => sum + (entry.csAt10 || 0), 0) / sameChampion.length) : null;
+  // Older recordings can hold the same boots several times (an estimate that came and went): the first purchase counts.
+  const finished = record.purchases.filter((entry) => entry.kind === "bought" && isFinished(entry.itemId));
+  const completed = finished.filter((entry, index) => finished.findIndex((other) => other.itemId === entry.itemId) === index);
   return {
     recordId: record.id,
     startedAt: record.startedAt,
@@ -58,7 +63,7 @@ export function recordedTimeline(record: GameRecord, matchedBy: RecordedTimeline
     csAt10: record.csAt10,
     csAt10Average: average,
     csAt10Games: sameChampion.length,
-    completed: record.purchases.filter((entry) => entry.kind === "bought" && isFinished(entry.itemId)).map((entry) => ({ time: entry.time, item: entry.item, itemId: entry.itemId })),
+    completed: completed.map((entry) => ({ time: entry.time, item: entry.item, itemId: entry.itemId })),
     purchases: record.purchases,
     deaths: record.deaths,
   };
@@ -75,10 +80,11 @@ export function deathEvents(recorded: RecordedTimeline, champion: string, laneOp
     const why: string[] = [];
     const better: string[] = [];
     if (helpers.length >= 2) {
-      why.push(`You were caught ${helpers.length + 1} against 1.`);
-      better.push("When several enemies are missing from the map, back off toward your team instead of staying alone.");
+      // The recording knows who took part in the kill, not whether teammates were there.
+      why.push(`${helpers.length + 1} enemies took part in this kill.`);
+      better.push("When several enemies can reach you, back off toward your team before you fight.");
     } else if (helpers.length === 1) {
-      why.push("Two enemies collapsed on you.");
+      why.push("Two enemies took part in this kill.");
     }
     if (death.goldUnspent >= UNSPENT_GOLD) {
       why.push(`You were holding ${death.goldUnspent.toLocaleString("en-US")}g: an item's worth of stats you weren't using.`);

@@ -10,6 +10,7 @@ import type { MetaBuild } from "@/lib/meta-builds";
 import { reviewBuild, type BuildReviewInput, type ReviewItem } from "@/lib/replay-build-review";
 import { reviewInsights } from "@/lib/replay-insights";
 import { deathEvents, matchRecordedGame, recordedTimeline } from "@/lib/replay-recorded";
+import { looksLikeReplay, readerErrorMessage } from "@/lib/replay-tool";
 import { gameIdFromReplayName, readRoflMetadata } from "@/lib/rofl-metadata";
 import type { GameRecord, ReplayAnalysis } from "@/lib/types";
 
@@ -244,7 +245,7 @@ test("recorded timeline: finished items in order, CS@10 average, deaths become t
   assert.equal(timeline.csAt10Average, 35);
   const events = deathEvents(timeline, "Yone", "Akali");
   assert.equal(events[0].title, "Died to Teemo + 2");
-  assert.match(events[0].why, /3 against 1.*3,283g/);
+  assert.match(events[0].why, /3 enemies took part.*3,283g/);
   assert.match(events[0].recommendation, /Recall and spend/);
   assert.match(events[1].why, /early solo death to your lane opponent/);
   assert.ok(events.every((event) => event.quality === "improve" && event.confidence.includes("recorded")));
@@ -252,6 +253,42 @@ test("recorded timeline: finished items in order, CS@10 average, deaths become t
 
 // ---------------------------------------------------------------------------------------------------------------
 // Insights (overview + priorities) and .rofl metadata
+
+test("recorded timeline: repeated boots count once; the CS@10 average keeps Swiftplay and normal games apart", () => {
+  const boots = (time: number, kind: "bought" | "sold") => ({ time, itemId: 3006, item: "Berserker's Greaves", kind });
+  const game = record({ purchases: [boots(400, "bought"), boots(1461, "sold"), boots(1544, "bought"), boots(1601, "sold"), boots(1752, "bought")] });
+  const timeline = recordedTimeline(game, "game-id", [record({ id: "s", csAt10: 30 }), record({ id: "n", csAt10: 70, mode: "CLASSIC", modeLabel: "CLASSIC" })], () => true);
+  assert.deepEqual(timeline.completed.map((entry) => entry.time), [400]);
+  assert.equal(timeline.csAt10Average, 30);
+  assert.equal(timeline.csAt10Games, 1);
+});
+
+test("a tank jungler gets no damage, lane or last-hit advice, and CS@10 within one step of the average is not judged", () => {
+  const player = { index: 1, participantId: 1, champion: "Skarner", name: "Me#1", team: 100, position: "JUNGLE", win: false, kills: 2, deaths: 4, assists: 9, killParticipation: 0.5, laneCs: 10, jungleCs: 90, cs: 100, gold: 9000, level: 14, damage: 9000, damageShare: 0.12, buildingDamage: 0, vision: 4, wardsPlaced: 1, wardsKilled: 0, longestLife: 300, teammateShielding: 0, items: [], itemIds: [], runes: [], spellInputs: { Q: 0, W: 0, E: 0, R: 0 }, immobilizations: 0 };
+  const analysis = (csAt10: number) => ({
+    schemaVersion: 2, replay: { name: "x.rofl", sha256: "x", clientVersion: "16.24.1", durationMs: 1_500_000, teamKills: 22, outcome: "loss", mode: { class: "swiftplay" } },
+    players: [player], enemyLane: [{ participantId: 6, champion: "Trundle", name: "", position: "JUNGLE", kills: 5, deaths: 3, assists: 4, cs: 130, gold: 12000, level: 16, damage: 15000, buildingDamage: 0 }],
+    deepMetrics: null, timeline: [], deepStatus: "", reportMarkdown: "",
+    review: { version: 1, dataPatch: "16.24.1", youId: 1, allies: [], enemies: [], caveats: [], builds: [{ participantId: 1, champion: "Skarner", role: "JUNGLE", scaling: "tank", topBuild: null, items: [], findings: [], enemySignals: [] }],
+      recorded: { recordId: "r", startedAt: "", matchedBy: "game-id", partial: false, csAt10, csAt10Average: 58, csAt10Games: 5, completed: [], purchases: [], deaths: [] } },
+  }) as unknown as ReplayAnalysis;
+  const close = reviewInsights(analysis(50));
+  assert.equal(close.facts.find((fact) => fact.id === "cs10")?.tone, "neutral");
+  assert.equal(close.facts.find((fact) => fact.id === "cs10")?.value, "50+");
+  assert.equal(close.facts.find((fact) => fact.id === "damage")?.tone, "neutral");
+  const text = JSON.stringify([close, reviewInsights(analysis(40))].flatMap((entry) => entry.priorities.map((priority) => [priority.title, priority.description])));
+  assert.match(text, /Out-farm their jungler/);
+  assert.doesNotMatch(text, /Deal more damage|lane|last-hitting/i);
+});
+
+test("a bad upload is refused, and a reader failure never shows the command line", () => {
+  assert.equal(looksLikeReplay(Buffer.from("PK\u0003\u0004 a zip renamed to .rofl")), false);
+  assert.equal(looksLikeReplay(Buffer.from("RIOT\u0002\u0000replay-bytes", "latin1")), true);
+  const failed = Object.assign(new Error("Command failed: python reviewer.py --player Someone#TAG"), { cmd: "python reviewer.py --player Someone#TAG", stderr: "Traceback (most recent call last):\r\n  File \"x\"\r\nValueError: Unsupported replay version\r\n" });
+  assert.equal(readerErrorMessage(failed), "Unsupported replay version");
+  assert.equal(readerErrorMessage(Object.assign(new Error("Command failed: x"), { cmd: "x", stderr: "" })), "The replay reader could not read this file.");
+  assert.match(readerErrorMessage(Object.assign(new Error("Command failed: x"), { cmd: "x", killed: true })), /too long/);
+});
 
 test("insights: lane gold decides the headline and deaths holding gold become the first priority", () => {
   const analysis = {

@@ -3,6 +3,7 @@ import { access, mkdir, readdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { aiProblem } from "@/lib/ai-failure";
 import { conformToSchema, extractJson, type JsonSchema } from "@/lib/ai-json";
 import { CodexRunError, type CodexJsonOptions } from "@/lib/codex-runner";
 import { HIDDEN_START_FAILED, spawnHidden } from "@/lib/hidden-desktop";
@@ -71,7 +72,10 @@ async function findClaude(): Promise<ClaudeCommand | null> {
   return desktop ? { command: desktop, prefix: [] } : null;
 }
 
-export function claudeBinary() {
+export async function claudeBinary(): Promise<ClaudeCommand | null> {
+  // The desktop app replaces its versioned folder when it updates itself: a remembered copy that is gone is looked up again.
+  const known = await state.binary?.catch(() => null);
+  if (known && !await exists(known.prefix[0] || known.command)) state.binary = undefined;
   const pending = state.binary ??= findClaude();
   // A miss is re-checked next time (the user may install it while Rift Lens runs).
   pending.then((found) => { if (!found) state.binary = undefined; }, () => { state.binary = undefined; });
@@ -115,12 +119,12 @@ function runClaude(binary: ClaudeCommand, args: string[], cwd: string, input: st
     child.stdout.on("data", capture("stdout"));
     child.stderr.on("data", capture("stderr"));
     child.stdin.on("error", () => { /* the CLI may exit before reading all of stdin */ });
-    child.on("error", (error) => { clearTimeout(timer); state.binary = undefined; reject(new CodexRunError("Claude Code could not be started.", error.message)); });
+    child.on("error", (error) => { clearTimeout(timer); state.binary = undefined; reject(new CodexRunError("Claude Code could not be started.", error.message, "setup")); });
     child.on("close", (code) => {
       clearTimeout(timer);
       if (stopped === "timeout") reject(new CodexRunError(`Claude took longer than ${Math.round(timeoutMs / 1000)} seconds and was stopped.`));
       else if (stopped === "output") reject(new CodexRunError("Claude returned too much output and was stopped."));
-      else if (code === HIDDEN_START_FAILED && !stdout) { state.binary = undefined; reject(new CodexRunError("Claude Code could not be started.", stderr.slice(-300))); }
+      else if (code === HIDDEN_START_FAILED && !stdout) { state.binary = undefined; reject(new CodexRunError("Claude Code could not be started.", stderr.slice(-300), "setup")); }
       else resolve({ stdout, stderr, code });
     });
     child.stdin.end(input);
@@ -175,12 +179,11 @@ function envelopeOf(stdout: string): Envelope | null {
 function failureFrom(result: { stdout: string; stderr: string; code: number | null }, envelope: Envelope | null) {
   const message = typeof envelope?.result === "string" ? envelope.result : "";
   const tail = `${message}\n${result.stderr}`.trim();
-  if (/not logged in|please run \/login|invalid api key|authentication|oauth|credential/i.test(tail)) {
+  const problem = aiProblem(tail);
+  if (problem === "limit") return new CodexRunError("Claude's usage limit was reached. Try again later or switch the AI provider.", tail.slice(-1200), "limit");
+  if (problem === "setup") {
     state.signedIn = { value: false, at: Date.now() };
-    return new CodexRunError("Claude Code is not signed in with your Claude account.", `${CLAUDE_SIGN_IN_HINT}${message ? ` (${message.slice(0, 200)})` : ""}`);
-  }
-  if (/usage limit|limit reached|rate.?limit|429|overloaded|quota/i.test(tail)) {
-    return new CodexRunError("Claude's usage limit was reached. Try again later or switch the AI provider.", tail.slice(-1200));
+    return new CodexRunError("Claude Code is not signed in with your Claude account.", `${CLAUDE_SIGN_IN_HINT}${message ? ` (${message.slice(0, 200)})` : ""}`, "setup");
   }
   return new CodexRunError("Claude could not finish the analysis.", tail.slice(-1600) || `exit code ${result.code}`);
 }
@@ -188,7 +191,7 @@ function failureFrom(result: { stdout: string; stderr: string; code: number | nu
 /** One headless Claude turn: the schema as structured output (and in the prompt), the answer checked, one retry when it does not fit. */
 export async function runClaudeJson(options: CodexJsonOptions): Promise<unknown> {
   const binary = await claudeBinary();
-  if (!binary) throw new CodexRunError("Claude Code was not found on this computer.", CLAUDE_INSTALL_HINT);
+  if (!binary) throw new CodexRunError("Claude Code was not found on this computer.", CLAUDE_INSTALL_HINT, "setup");
   const schema = JSON.parse(await readFile(options.schemaPath, "utf8")) as JsonSchema;
   const webSearch = options.webSearch === true;
   const cwd = await workspace(options.cacheRoot);

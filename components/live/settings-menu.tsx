@@ -44,7 +44,7 @@ function ProviderRow() {
   const current = status?.providers[status.provider];
   const hint = error || (!status ? "Checking…" : current?.signedIn ? `${PROVIDER_OPTIONS.find((option) => option.value === status.provider)?.name} signed in` : current?.hint || "Not signed in");
   return (
-    <div className="voice-row">
+    <div className="voice-row is-stacked">
       <span><b>AI provider</b><small>{hint}</small></span>
       <div className="mode-toggle">
         {PROVIDER_OPTIONS.map((option) => <button type="button" key={option.value} disabled={!status} className={status?.provider === option.value ? "active" : ""} onClick={() => choose(option.value)}>{option.label}</button>)}

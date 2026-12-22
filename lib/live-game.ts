@@ -22,7 +22,7 @@ import {
 } from "@/lib/champion-traits";
 import { resetBootsSlot, slottedBoots, type BootsItem } from "@/lib/boots-slot";
 import { aliveSampleAt, historyKey, recordSample, type HistorySample } from "@/lib/live-history";
-import { evidencePick, isMetaItem, metaBuildFor, metaOption, metaOriginLabel, metaPatchNote, optionEvidence, roleName, withRoute, type MetaBuild } from "@/lib/meta-builds";
+import { evidencePick, isMetaItem, metaBuildFor, metaOption, metaOriginLabel, metaPatchNote, optionEvidence, roleName, withRoute, type MetaBuild, type MetaOption } from "@/lib/meta-builds";
 import { ensureRouteChoicesLoaded, gameRoute, rankRoutes, routeFeatures, type RouteChampion, type RouteItem } from "@/lib/build-routes";
 import { ensureJunglePlansLoaded, planStep, storedJunglePlan } from "@/lib/jungle-plan";
 import {
@@ -133,12 +133,13 @@ type CatalogItem = {
 };
 /**
  * `fallback` = Data Dragon was unreachable and the small hard-coded FALLBACK_ITEMS list is in use. `aliases` = item id →
- * the catalog item it counts as (free rune boots → Boots). `swiftplayPrices` = Riot's Swiftplay price and recipe for the
- * items Swiftplay sells differently (Data Dragon's 32xxxx copies: Frozen Heart 2700 instead of 2500, Mikael's Blessing
+ * the catalog item it counts as (free rune boots → Boots, a used Seeker's Armguard → Seeker's Armguard). `evolved` = the
+ * same for the player's own items that grew into something no shop sells (Seraph's Embrace → Archangel's Staff).
+ * `swiftplayPrices` = Riot's Swiftplay price and recipe for the items Swiftplay sells differently (Data Dragon's 32xxxx copies: Frozen Heart 2700 instead of 2500, Mikael's Blessing
  * needs a Ruby Crystal more), by the Summoner's Rift id; `mode` = "swiftplay" on a catalog with them in place (catalogFor).
  */
 type Catalog = {
-  version: string; byName: Map<string, CatalogItem>; byId: Map<number, CatalogItem>; fallback?: boolean; aliases?: Map<number, number>;
+  version: string; byName: Map<string, CatalogItem>; byId: Map<number, CatalogItem>; fallback?: boolean; aliases?: Map<number, number>; evolved?: Map<number, number>;
   swiftplayPrices?: Map<number, { cost: number; baseCost: number; sellValue: number; from: number[] }>;
   mode?: "swiftplay";
 };
@@ -451,12 +452,22 @@ async function fetchCatalog(): Promise<Catalog> {
     maps?: Record<string, boolean>;
     requiredChampion?: string;
     requiredAlly?: string;
+    specialRecipe?: number;
     inStore?: boolean;
     gold?: { total?: number; base?: number; sell?: number; purchasable?: boolean };
   }> };
+  // An item that using it up left behind (Shattered Armguard after Seeker's Armguard's shield) still builds into the same
+  // item for the same price, but that recipe names only the original: it counts as the original and is never a purchase.
+  const usedUp = new Map<number, number>();
+  for (const [id, item] of Object.entries(payload.data || {})) {
+    const recipes = (item.into || []).map((into) => payload.data?.[into]?.from || []);
+    if (Number(id) >= 100000 || !item.from?.length || !recipes.length || recipes.some((from) => from.includes(id))) continue;
+    const base = recipes[0].find((from) => { const other = payload.data?.[from]; return other?.gold?.total === item.gold?.total && (other?.from || []).join() === item.from!.join(); });
+    if (base) usedUp.set(Number(id), Number(base));
+  }
   // Mode copies (ids >= 100000, e.g. 667666 The Collector) and champion/ally-locked items are left out.
   const items: CatalogItem[] = Object.entries(payload.data || {}).flatMap(([id, item]) => item.name && item.gold?.purchasable && item.maps?.["11"] && Number(id) < 100000
-    && !item.requiredChampion && !item.requiredAlly && item.inStore !== false
+    && !item.requiredChampion && !item.requiredAlly && item.inStore !== false && !usedUp.has(Number(id))
     ? [{
         id: Number(id),
         name: item.name,
@@ -486,11 +497,17 @@ async function fetchCatalog(): Promise<Catalog> {
   if (!byId.size) throw new Error("Data Dragon item data was empty");
   // Free boots no shop sells (Slightly Magical Footwear's) build into the same upgrades as a purchasable boots item: they
   // count as that item, so the build path, upgrades and the boots slot see boots.
-  const aliases = new Map<number, number>();
+  const aliases = new Map<number, number>(usedUp);
   for (const [id, item] of Object.entries(payload.data || {})) {
     if (byId.has(Number(id)) || !item.tags?.includes("Boots") || !item.into?.length) continue;
     const base = byId.get(Number(item.into[0]))?.from?.find((from) => byId.get(from)?.tags?.includes("Boots"));
     if (base) aliases.set(Number(id), base);
+  }
+  // Completed items that turn into a stronger one the shop does not sell (Manamune → Muramana): `specialRecipe` = the original.
+  const evolved = new Map<number, number>();
+  for (const [id, item] of Object.entries(payload.data || {})) {
+    const base = byId.get(Number(item.specialRecipe));
+    if (base && base.cost >= 2000 && !byId.has(Number(id))) evolved.set(Number(id), base.id);
   }
   // Swiftplay's own prices: Data Dragon lists every item Swiftplay sells at another price as a copy with id 32 + the
   // Summoner's Rift id (323110 Frozen Heart: 800 to combine instead of 600). The live game reports those copy ids too.
@@ -508,7 +525,7 @@ async function fetchCatalog(): Promise<Catalog> {
   }
   // This patch's item tips for every getItemUsageTip caller on the server (lib/item-synergy.ts).
   registerItemTips(version, [...byName.values()]);
-  return { version, byName, byId, fallback: false, aliases, swiftplayPrices };
+  return { version, byName, byId, fallback: false, aliases, evolved, swiftplayPrices };
 }
 
 const modeCatalogs = new WeakMap<Catalog, Catalog>();
@@ -576,63 +593,72 @@ async function loadChampionContext(version: string, champion: string, index: Cha
 }
 
 /**
- * What the shop charges for `item` given the pieces owned (`owned`: id → count): every owned piece of its recipe tree is
- * used once, as League does (Sheen with a Glowing Mote owned costs 650, not 900).
+ * What the shop charges for `item` and what it takes: every owned piece of its recipe tree is used once, as League does
+ * (Sheen with a Glowing Mote owned costs 650, not 900). `left` = the inventory without the used pieces, `used` = how many
+ * pieces (each frees its slot).
  */
-function shopPrice(item: CatalogItem, owned: Map<number, number>, catalog: Catalog): number {
-  const pool = new Map(owned);
+function shopBuy(item: CatalogItem, owned: Map<number, number>, catalog: Catalog): { cost: number; used: number; left: Map<number, number> } {
+  const left = new Map(owned);
+  let used = 0;
   const price = (piece: CatalogItem, top: boolean): number => {
-    const count = top ? 0 : pool.get(piece.id) || 0;
-    if (count > 0) { pool.set(piece.id, count - 1); return 0; }
+    const count = top ? 0 : left.get(piece.id) || 0;
+    if (count > 0) { left.set(piece.id, count - 1); used += 1; return 0; }
     const from = (piece.from || []).map((id) => catalog.byId.get(id)).filter((entry): entry is CatalogItem => Boolean(entry));
     if (!from.length) return piece.cost;
     const combine = piece.baseCost ?? Math.max(0, piece.cost - from.reduce((sum, component) => sum + component.cost, 0));
     return combine + from.reduce((sum, component) => sum + price(component, false), 0);
   };
-  return price(item, true);
+  return { cost: price(item, true), used, left };
 }
 
-function purchaseStep(target: CatalogItem, active: LiveGameSnapshot["activePlayer"], catalog: Catalog): LiveRecommendation["nextStep"] {
-  const currentGold = Math.max(0, Math.floor(active.currentGold));
-  const ownedCounts = new Map<number, number>();
-  for (const item of active.items) ownedCounts.set(item.id, (ownedCounts.get(item.id) || 0) + Math.max(1, item.count));
-  const direct = (target.from || []).map((id) => catalog.byId.get(id)).filter((item): item is CatalogItem => Boolean(item));
-  const remainingDirect = direct.filter((component) => {
-    const count = ownedCounts.get(component.id) || 0;
-    if (count <= 0) return true;
-    ownedCounts.set(component.id, count - 1);
-    return false;
-  });
+type Shopper = {
+  gold: number;
+  /** Item slots taken (inSlot). */
+  slots: number;
+  owned: Map<number, number>;
+  /** Owned pieces another goal of this trip needs: never used up for this one. */
+  reserved?: Map<number, number>;
+};
+const shopperOf = (active: LiveGameSnapshot["activePlayer"]): Shopper => ({ gold: Math.max(0, Math.floor(active.currentGold)), slots: active.items.filter(inSlot).length, owned: ownedCounts(active) });
 
-  if (!remainingDirect.length && direct.length) {
-    const combineCost = target.baseCost || Math.max(0, target.cost - direct.reduce((sum, component) => sum + component.cost, 0));
-    return { itemId: target.id, item: target.name, cost: combineCost, affordable: currentGold >= combineCost, goldNeeded: Math.max(0, combineCost - currentGold) };
-  }
-
-  const candidates = new Map<number, CatalogItem>();
-  const visit = (item: CatalogItem, depth: number) => {
-    candidates.set(item.id, item);
-    if (depth >= 3) return;
+/**
+ * The next purchase toward `target`, the one rule behind the buy card (alive) and the death screen's shopping list: the
+ * target itself when the gold and the slots allow it, else the most expensive missing recipe piece that can be bought now
+ * (one that uses up held pieces fits a full inventory: Hextech Alternator over an Amplifying Tome). `buy` = that purchase,
+ * null when nothing can be bought; `saveFor` = the cheapest piece the slots allow, else the target.
+ */
+function nextPurchase(target: CatalogItem, shopper: Shopper, catalog: Catalog) {
+  const held = shopper.reserved || new Map<number, number>();
+  const pool = new Map(shopper.owned);
+  for (const [id, count] of held) pool.set(id, (pool.get(id) || 0) - count);
+  const queue: CatalogItem[] = [target];
+  let saveFor: { item: CatalogItem; cost: number } | null = null;
+  let guard = 0;
+  while (queue.length && guard++ < 40) {
+    queue.sort((left, right) => right.cost - left.cost);
+    const item = queue.shift()!;
+    // League refuses a purchase that overflows an exclusive group (Last Whisper while owning Mortal Reminder).
+    if (conflict(item.id, shopper.owned, [], recipeOf(catalog))) continue;
+    const trade = shopBuy(item, shopper.owned, catalog);
+    if (shopper.slots + 1 - trade.used <= 6 && [...held].every(([id, count]) => (trade.left.get(id) || 0) >= count)) {
+      if (trade.cost <= shopper.gold) return { buy: { item, ...trade }, saveFor: { item, cost: trade.cost } };
+      if (!saveFor || trade.cost < saveFor.cost) saveFor = { item, cost: trade.cost };
+    }
     for (const childId of item.from || []) {
       const child = catalog.byId.get(childId);
-      if (child) visit(child, depth + 1);
+      // Held pieces are set aside for this recipe; only the missing ones become purchases.
+      if ((pool.get(childId) || 0) > 0) pool.set(childId, pool.get(childId)! - 1);
+      else if (child) queue.push(child);
     }
-  };
-  for (const item of remainingDirect) visit(item, 0);
-  // A recipe piece League would refuse (an exclusive group the inventory already fills) is never the next purchase.
-  const stock = active.items.map((item) => ({ id: item.id, count: item.count }));
-  const available = [...candidates.values()].filter((item) => !(active.items.some((owned) => owned.id === item.id) && remainingDirect.some((directItem) => directItem.id !== item.id))
-    && (item.id === target.id || !conflict(item.id, stock, [], recipeOf(catalog))));
-  // Priced as the shop prices them: pieces already owned inside a candidate's recipe are not paid again.
-  // The target itself from the whole inventory (ownedCounts above has its owned direct components taken out).
-  const inventory = new Map<number, number>();
-  for (const item of active.items) inventory.set(item.id, (inventory.get(item.id) || 0) + Math.max(1, item.count));
-  const priceOf = new Map(available.map((item) => [item.id, shopPrice(item, ownedCounts, catalog)]));
-  priceOf.set(target.id, shopPrice(target, inventory, catalog));
-  const cost = (item: CatalogItem) => priceOf.get(item.id) ?? item.cost;
-  const affordable = available.filter((item) => cost(item) <= currentGold).sort((a, b) => cost(b) - cost(a))[0];
-  const next = affordable || available.sort((a, b) => cost(a) - cost(b))[0] || target;
-  return { itemId: next.id, item: next.name, cost: cost(next), affordable: currentGold >= cost(next), goldNeeded: Math.max(0, cost(next) - currentGold) };
+  }
+  return { buy: null, saveFor: saveFor || { item: target, cost: shopBuy(target, shopper.owned, catalog).cost } };
+}
+
+/** The buy card's "next step" toward a build item: what to buy now, else what to save for. */
+function purchaseStep(target: CatalogItem, active: LiveGameSnapshot["activePlayer"], catalog: Catalog): NonNullable<LiveRecommendation["nextStep"]> {
+  const shopper = shopperOf(active);
+  const { buy, saveFor } = nextPurchase(target, shopper, catalog);
+  return { itemId: saveFor.item.id, item: saveFor.item.name, cost: saveFor.cost, affordable: Boolean(buy), goldNeeded: Math.max(0, saveFor.cost - shopper.gold) };
 }
 
 // Shared catalog helpers for other server modules (HELP ME route validates AI-named items with these).
@@ -644,7 +670,7 @@ export const getItemCatalog = async (game?: { mode?: string; itemPrices?: "swift
   const swiftplay = typeof game === "string" ? /SWIFT/i.test(game) : game?.itemPrices ? game.itemPrices === "swiftplay" : /SWIFT/i.test(game?.mode || "");
   return swiftplay ? catalogFor(catalog, "swiftplay") : catalog;
 };
-export const nextPurchaseToward = (target: ItemInfo, active: LiveGameSnapshot["activePlayer"], catalog: ItemCatalog) => purchaseStep(target, active, catalog);
+export const nextPurchaseToward = (target: ItemInfo, active: LiveGameSnapshot["activePlayer"], catalog: ItemCatalog): LiveRecommendation["nextStep"] => purchaseStep(target, active, catalog);
 
 /** Exact name, then id-mapped fallback, then a unique prefix/substring match ("Collector" → The Collector). */
 export function findItem(catalog: ItemCatalog, name: string): ItemInfo | null {
@@ -719,38 +745,18 @@ function investedValue(item: CatalogItem, active: LiveGameSnapshot["activePlayer
 
 type Purchase = LiveDeathMoment["buyNow"][number];
 
-/** Greedy recipe walk: buy the target outright if it fits, else the most valuable affordable components toward it. */
-function planPurchases(target: CatalogItem, state: { gold: number; slots: number; owned: Map<number, number>; bought: number[] }, catalog: Catalog, limit: number): Purchase[] {
+/** One shop trip toward `target`: nextPurchase again and again until the gold, the slots or `limit` stop it; updates `shopper`. */
+function planPurchases(target: CatalogItem, shopper: Shopper, catalog: Catalog, limit: number): Purchase[] {
   const buys: Purchase[] = [];
-  const queue: CatalogItem[] = [target];
-  let guard = 0;
-  while (queue.length && buys.length < limit && guard++ < 40) {
-    queue.sort((left, right) => right.cost - left.cost);
-    const item = queue.shift()!;
-    // League refuses a purchase that overflows an exclusive group (Last Whisper while owning Mortal Reminder), counting
-    // what this trip already bought.
-    if (conflict(item.id, state.owned, state.bought, recipeOf(catalog))) continue;
-    const trial = new Map(state.owned);
-    const consumed = consumeOwned(item, trial, catalog);
-    const cost = Math.max(0, item.cost - consumed.value);
-    const slotsAfter = state.slots + 1 - consumed.slots;
-    if (cost <= state.gold && slotsAfter <= 6) {
-      buys.push({ itemId: item.id, item: item.name, cost, forItem: item.id === target.id ? null : target.name });
-      state.gold -= cost;
-      state.slots = slotsAfter;
-      state.owned = trial;
-      state.bought.push(item.id);
-      continue;
-    }
-    for (const childId of item.from || []) {
-      const count = state.owned.get(childId) || 0;
-      // Owned components are reserved for this recipe; only missing ones become purchase candidates.
-      if (count > 0) state.owned.set(childId, count - 1);
-      else {
-        const child = catalog.byId.get(childId);
-        if (child) queue.push(child);
-      }
-    }
+  while (buys.length < limit) {
+    const { buy } = nextPurchase(target, shopper, catalog);
+    if (!buy) break;
+    buys.push({ itemId: buy.item.id, item: buy.item.name, cost: buy.cost, forItem: buy.item.id === target.id ? null : target.name });
+    shopper.gold -= buy.cost;
+    shopper.slots += 1 - buy.used;
+    shopper.owned = buy.left;
+    shopper.owned.set(buy.item.id, (shopper.owned.get(buy.item.id) || 0) + 1);
+    if (buy.item.id === target.id) break;
   }
   return buys;
 }
@@ -776,6 +782,10 @@ type BuildPlan = {
   notes: Map<number, string>;
   /** Item id → the stronger default it stands in for only because the player holds its components (no heavy signal). */
   started: Map<number, string>;
+  /** The build's backbone: core slots of the top build, else the class default's opener. */
+  core: Set<number>;
+  /** Top build: slot id → the item in it (resolveMetaSlots), kept for the step under way. */
+  slotItems: Map<string, number>;
 };
 
 const BOOTS_NAME = /\bboots\b|greaves|shoes|treads|steelcaps|swiftness|lucidity|swiftmarch|crushers|armored advance|forever forward|symbiotic soles|synchronized souls|spellslinger/i;
@@ -787,13 +797,6 @@ export const isUpgradedBoots = (item: Pick<ItemInfo, "id" | "name" | "tags">) =>
 
 function soldUpgradedBoots(sold: Set<number>, catalog: Catalog) {
   return [...sold].some((id) => isUpgradedBootsItem(catalog.byId.get(id) || { id, name: "" }));
-}
-
-/** With a full inventory, a component cannot be bought on its own: the next step is the whole item at its remaining cost. */
-function wholeItemStep(target: CatalogItem, active: LiveGameSnapshot["activePlayer"], catalog: Catalog): NonNullable<LiveRecommendation["nextStep"]> {
-  const cost = Math.max(0, target.cost - investedValue(target, active, catalog));
-  const gold = Math.max(0, Math.floor(active.currentGold));
-  return { itemId: target.id, item: target.name, cost, affordable: gold >= cost, goldNeeded: Math.max(0, cost - gold) };
 }
 
 function ownsUpgradedBoots(active: LiveGameSnapshot["activePlayer"], catalog: Catalog) {
@@ -899,22 +902,35 @@ const isCritItem = (item: CatalogItem) => Boolean(item.tags?.includes("CriticalS
 /** On-hit / attack-speed value without crit (Blade of The Ruined King, Kraken Slayer, Wit's End…), from Data Dragon tags. */
 const isOnHitOnly = (item: CatalogItem) => !isCritItem(item) && Boolean(item.tags?.some((tag) => tag === "OnHit" || tag === "AttackSpeed"));
 
+/** Held components decide a slot from this much gold: a lone Amplifying Tome or Long Sword fits half the shop. */
+const COMMITTED_GOLD = 800;
+
+/** The build step that was next with COMMITTED_GOLD of its components held, and the item of every slot then (by slot id). */
+type UnderwayStep = { id: number; slotItems: Map<string, number> };
+
 /**
- * Turns the curated top build's slots into items. Per slot, the first rule that applies wins:
- * 1. an owned option fills the slot (any owned upgraded boots fill the boots slot);
- * 2. the option the player already holds components for (most gold invested; components claimed by an earlier slot don't count twice);
- * 3. a counter option whose enemy signal is HEAVY (lib/enemy-stats.ts counterSignalFor: Lord Dominik's Regards when their
+ * Turns the curated top build's slots into items. The build is first read as if nothing were bought; each slot takes the
+ * first of these that applies:
+ * 1. a counter option whose enemy signal is HEAVY (lib/enemy-stats.ts counterSignalFor: Lord Dominik's Regards when their
  *    armor stacks, Mortal Reminder into heavy healing, Gluttonous Greaves into heavy poke, Mercurial into heavy hard CC);
- * 4. the player's own pick among the options: a marked preferred item, else the option earliest in their usual build;
- * 5. the default: for a crit-scaling kit, on-hit / attack-speed options without crit (Data Dragon tags) step aside while a
+ * 2. the player's own pick among the options: a marked preferred item, else the option earliest in their usual build;
+ * 3. the default: for a crit-scaling kit, on-hit / attack-speed options without crit (Data Dragon tags) step aside while a
  *    crit option is left; then the best-evidenced option (lib/meta-builds.ts evidencePick: its own win rate, else the best
  *    core containing it, sample-guarded) when it beats the source's first option by EVIDENCE.minGap; else the first option
  *    (the most-built one: slots are ordered by popularity, not results).
+ * Then the inventory moves it only where the player left it, so following the build never changes the build:
+ * 4. an owned item the build already names stays in its slot; an owned option it does not name fills the first open slot
+ *    that lists it (any owned upgraded boots fill the boots slot);
+ * 5. the step the player is in the middle of (`underway`) stays when a signal that turned heavy since would replace it (two
+ *    Needlessly Large Rods in, Rabadon's Deathcap is finished first): it and the owned items keep the slots they had;
+ * 6. held components that no step of the build uses (COMMITTED_GOLD of them, any for the boots) switch a slot to the option
+ *    they are for, when that has more gold in it than the slot's own pick.
  * Only options of the slot are ever considered, so items the player habitually builds outside the top build never enter the
  * path. Avoided items, items sold this game and conditional options (`when`) whose signal is not heavy are skipped.
  * `personal` = the player's history/preferences decided at least one real choice; `counters` = item id → the numeric reason
  * a heavy signal gave for picking it; `notes` = item id → why the default differs from the source's first option;
- * `started` = item id → the slot default it displaced only because the player holds its components (no heavy signal).
+ * `started` = item id → the slot default it displaced only because the player holds its components (no heavy signal);
+ * `core` = ids of the items that fill the core slots; `slotItems` = slot id → item id.
  */
 export function resolveMetaSlots(
   meta: MetaContext,
@@ -923,24 +939,22 @@ export function resolveMetaSlots(
   brief: PlayerBrief | null,
   avoid: Set<string>,
   sold: Set<number>,
-): { items: CatalogItem[]; personal: boolean; counters: Map<number, string>; notes: Map<number, string>; started: Map<number, string> } {
+  underway: UnderwayStep | null = null,
+  /** Heavy counters that get a step of their own when no slot takes them (insertCounter): their pieces are theirs. */
+  claims: CatalogItem[] = [],
+): { items: CatalogItem[]; personal: boolean; counters: Map<number, string>; notes: Map<number, string>; started: Map<number, string>; core: Set<number>; slotItems: Map<string, number> } {
+  type Slot = MetaBuild["slots"][number];
   const ownedIds = new Set(active.items.map((item) => item.id));
-  const counters = new Map<number, string>();
-  const notes = new Map<number, string>();
-  const started = new Map<number, string>();
-  const components = ownedCounts(active);
+  const inventory = ownedCounts(active);
   const usual = (brief?.usualBuild || []).map(key);
   const preferred = new Set((brief?.preferredItems || []).map(key));
   const ownedBoots = active.items.map((item) => catalog.byId.get(item.id)).find((item): item is CatalogItem => Boolean(item && isUpgradedBootsItem(item))) || null;
-  const used = new Set<number>();
-  const items: CatalogItem[] = [];
-  let personal = false;
   const profile = meta.profile;
   // Heavy burst (fed assassins/divers): the slot holding the anti-burst option (Guardian Angel…) moves up to the 4th
   // completed item instead of waiting for the 6th: the player was dying to them long before then.
-  let slots = [...meta.entry.slots];
+  const slots = [...meta.entry.slots];
   if (signalHeavy(profile, "burstThreat")) {
-    const isDefensive = (slot: (typeof slots)[number]) => slot.options.some((option) => counterSignalFor(option.item, option.when, option.condition) === "burstThreat");
+    const isDefensive = (slot: Slot) => slot.options.some((option) => { const item = catalogChoice(catalog, [option.item]); return item && answeredSignal(item, counterSignalFor(option.item, option.when, option.condition), profile) === "burstThreat"; });
     const from = slots.findIndex((slot, index) => index > 0 && isDefensive(slot));
     let seen = 0;
     const after = slots.findIndex((slot) => slot.kind !== "boots" && ++seen === 3);
@@ -955,111 +969,158 @@ export function resolveMetaSlots(
   // Exclusive item groups (lib/item-groups.ts): an un-owned option is skipped when the inventory or an earlier un-owned pick
   // already fills its group (owning Mortal Reminder rules out Lord Dominik's Regards, Serylda's, Black Cleaver, Terminus).
   const recipe = recipeOf(catalog);
-  const planned: number[] = [];
-  const displaced = new Set<number>();
+  const signalOf = (item: CatalogItem, option: MetaOption) => answeredSignal(item, counterSignalFor(option.item, option.when, option.condition), meta.profile);
   // A heavy counter option (Mortal Reminder into heavy healing) claims its group up front, so an earlier slot does not
   // spend that group on a non-counter option (Lord Dominik's Regards in the 3rd slot would lock Mortal Reminder out of the 5th).
   const reserved = slots.flatMap((slot) => slot.options).flatMap((option) => {
     const item = catalogChoice(catalog, [option.item]);
-    const signal = counterSignalFor(option.item, option.when, option.condition);
-    if (!item || !signal || !signalHeavy(profile, signal) || ownedIds.has(item.id) || sold.has(item.id) || avoid.has(key(item.name))) return [];
-    return conflict(item.id, ownedCounts(active), [], recipe) ? [] : [item.id];
+    const signal = item && signalOf(item, option);
+    if (!item || !signal || !signalHeavy(profile, signal) || sold.has(item.id) || avoid.has(key(item.name))) return [];
+    return !ownedIds.has(item.id) && conflict(item.id, inventory, [], recipe) ? [] : [item.id];
   });
-  for (const slot of slots) {
-    if (slot.kind === "boots" && ownedBoots) {
-      if (!used.has(ownedBoots.id)) { used.add(ownedBoots.id); items.push(ownedBoots); }
-      continue;
-    }
-    const options = slot.options.flatMap((option) => {
-      const item = catalogChoice(catalog, [option.item]);
-      if (!item || used.has(item.id) || avoid.has(key(item.name))) return [];
-      const owned = ownedIds.has(item.id);
-      const signal = counterSignalFor(option.item, option.when, option.condition);
-      const heavy = signalHeavy(meta.profile, signal);
-      // A conditional option is only chosen when its enemy signal is heavy (an owned one still fills the slot); an option
-      // that does not suit the champion's scaling is never picked.
-      // An item a counter pushed out of an earlier slot is not conditional here (Infinity Edge "if delayed at third item").
-      if (!owned && (sold.has(item.id) || (option.when && !heavy && !displaced.has(item.id)) || (meta.fits && !meta.fits(item)))) return [];
-      if (!owned && conflict(item.id, ownedCounts(active), planned, recipe)) return [];
-      if (!owned && !(heavy && signal) && reserved.some((id) => id !== item.id && Boolean(conflict(item.id, ownedCounts(active), [...planned, id], recipe)))) return [];
-      return [{ item, owned, counter: heavy && signal ? signalReason(meta.profile!, signal) : null }];
-    });
-    if (!options.length) continue;
-    let pick = options.find((option) => option.owned) || null;
-    if (!pick) {
-      const invested = options.map((option) => ({ option, value: consumeOwned(option.item, new Map(components), catalog).value }));
-      const most = Math.max(...invested.map((entry) => entry.value));
-      // Components decide only between options that use them; equal investment falls through to the counter / player's pick.
-      const funded = most > 0 ? invested.filter((entry) => entry.value === most).map((entry) => entry.option) : options;
-      // Against a squishy team, drop armor-pen options while something else is left (owned/funded picks already won above).
-      const unarmored = <T extends { item: CatalogItem }>(list: T[]) => {
-        const kept = squishy && list.length > 1 ? list.filter((option) => !penetration(option.item)) : list;
-        return kept.length ? kept : list;
-      };
-      const candidates = unarmored(funded);
-      const demoted = candidates.length < funded.length;
+  /** The options of a slot that may be picked at all, whatever is planned. */
+  const optionsOf = (slot: Slot) => slot.options.flatMap((option) => {
+    const item = catalogChoice(catalog, [option.item]);
+    if (!item || avoid.has(key(item.name))) return [];
+    const owned = ownedIds.has(item.id);
+    const signal = signalOf(item, option);
+    const heavy = signalHeavy(profile, signal);
+    if (!owned && (sold.has(item.id) || (meta.fits && !meta.fits(item)) || conflict(item.id, inventory, [], recipe))) return [];
+    return [{ item, owned, signal, heavy, conditional: Boolean(option.when) && !heavy, counter: heavy && signal ? signalReason(profile!, signal) : null }];
+  });
+  const listed = new Map(slots.map((slot) => [slot, optionsOf(slot)]));
+  /** Leaves its exclusive group to a heavy counter that needs it. */
+  const yields = (item: CatalogItem, heavy: boolean, planned: number[]) => !heavy && reserved.some((id) => id !== item.id && Boolean(conflict(item.id, inventory, [...planned, id], recipe)));
+
+  /** The whole build with some slots already decided (`fixed`). */
+  const build = (fixed: Map<Slot, CatalogItem>) => {
+    const picks = new Map<Slot, CatalogItem>();
+    const counters = new Map<number, string>();
+    const notes = new Map<number, string>();
+    const planned = [...fixed.values()].flatMap((item) => ownedIds.has(item.id) ? [] : [item.id]);
+    const displaced = new Set<number>();
+    const used = new Set([...fixed.values()].map((item) => item.id));
+    let personal = false;
+    const take = (slot: Slot, item: CatalogItem) => {
+      picks.set(slot, item);
+      used.add(item.id);
+      if (!ownedIds.has(item.id) && !planned.includes(item.id)) planned.push(item.id);
+    };
+    for (const slot of slots) {
+      if (slot.kind === "boots" && ownedBoots) {
+        if (!used.has(ownedBoots.id)) take(slot, ownedBoots);
+        continue;
+      }
+      const settled = fixed.get(slot);
+      if (settled) { take(slot, settled); continue; }
+      const options = listed.get(slot)!.filter(({ item, owned, heavy, conditional }) => {
+        // A conditional option is only chosen when its enemy signal is heavy. An item a counter pushed out of an earlier
+        // slot is not conditional here (Infinity Edge "if delayed at third item").
+        if (used.has(item.id) || (conditional && !displaced.has(item.id))) return false;
+        return owned || (!conflict(item.id, inventory, planned, recipe) && !yields(item, heavy, planned));
+      });
+      if (!options.length) continue;
+      // Against a squishy team, drop armor-pen options while something else is left.
+      const kept = squishy && options.length > 1 ? options.filter((option) => !penetration(option.item)) : options;
+      const candidates = kept.length ? kept : options;
+      const demoted = candidates.length < options.length;
       const counter = candidates.length > 1 ? candidates.find((option) => option.counter) : undefined;
       const rank = (item: CatalogItem) => preferred.has(key(item.name)) ? -1 : usual.includes(key(item.name)) ? usual.indexOf(key(item.name)) : Infinity;
-      const mine = candidates.length > 1 ? [...candidates].sort((a, b) => rank(a.item) - rank(b.item)).find((option) => rank(option.item) !== Infinity) : undefined;
-      // Rule 5, the default: crit before on-hit-only for a crit-scaling kit, then the research's win-rate evidence.
+      const favourite = (list: typeof options) => [...list].sort((a, b) => rank(a.item) - rank(b.item)).find((option) => rank(option.item) !== Infinity);
+      const mine = candidates.length > 1 ? favourite(candidates) : undefined;
+      // Rule 3, the default: crit before on-hit-only for a crit-scaling kit, then the research's win-rate evidence.
       const metaOf = (item: CatalogItem) => slot.options.find((option) => key(option.item) === key(item.name)) || { item: item.name };
-      const defaultOf = (list: typeof candidates) => {
-        const critPool = meta.critScaling && list.some((option) => isCritItem(option.item)) ? list.filter((option) => !isOnHitOnly(option.item)) : list;
-        const pool = critPool.length ? critPool : list;
-        const evidence = evidencePick(meta.entry, pool.map((option) => metaOf(option.item)));
-        const chosen = pool[evidence.index];
-        let note = "";
-        const over = list[0].item.name;
-        if (!pool.includes(list[0])) note = `${chosen.item.name} over ${over}: your kit scales with critical strikes`;
-        else if (chosen !== list[0]) {
-          const own = optionEvidence(meta.entry, metaOf(chosen.item));
-          const was = optionEvidence(meta.entry, metaOf(list[0].item));
-          note = evidence.kind === "own" ? `${chosen.item.name} over ${over}: it wins more in this slot (${own.own}% vs ${was.own}%)`
-            : `${chosen.item.name} over ${over}: its builds win more (${own.core!.winRate}% over ${own.core!.games.toLocaleString("en-US")} games vs ${was.core!.winRate}%)`;
-        }
-        return { chosen, note };
-      };
-      const fallback = defaultOf(candidates);
-      const usualPick = mine || fallback.chosen;
+      const critPool = meta.critScaling && candidates.some((option) => isCritItem(option.item)) ? candidates.filter((option) => !isOnHitOnly(option.item)) : candidates;
+      const pool = critPool.length ? critPool : candidates;
+      const evidence = evidencePick(meta.entry, pool.map((option) => metaOf(option.item)));
+      const chosen = pool[evidence.index];
+      let note = "";
+      const over = candidates[0].item.name;
+      if (!pool.includes(candidates[0])) note = `${chosen.item.name} over ${over}: your kit scales with critical strikes`;
+      else if (chosen !== candidates[0]) {
+        const own = optionEvidence(meta.entry, metaOf(chosen.item));
+        const was = optionEvidence(meta.entry, metaOf(candidates[0].item));
+        note = evidence.kind === "own" ? `${chosen.item.name} over ${over}: it wins more in this slot (${own.own}% vs ${was.own}%)`
+          : `${chosen.item.name} over ${over}: its builds win more (${own.core!.winRate}% over ${own.core!.games.toLocaleString("en-US")} games vs ${was.core!.winRate}%)`;
+      }
+      const usualPick = mine || chosen;
       // A core item a counter displaced earlier (heavy healing: Mortal Reminder took Infinity Edge's 3rd slot) takes the
       // first later slot that lists it, ahead of that slot's own default.
       const carried = candidates.find((option) => displaced.has(option.item.id));
       if (!counter && !carried && mine) personal = true;
-      pick = counter || carried || usualPick;
+      const pick = counter || carried || usualPick;
       if (carried && pick === carried) displaced.delete(carried.item.id);
-      if (counter && pick === counter && usualPick !== counter && !slot.options.find((option) => key(option.item) === key(usualPick.item.name))?.when) {
-        displaced.add(usualPick.item.id);
-      }
+      if (counter && pick === counter && usualPick !== counter && !metaOf(usualPick.item).when) displaced.add(usualPick.item.id);
       // The counter reason travels only when the signal changed the pick, or picked a conditional option.
-      const conditional = Boolean(slot.options.find((option) => key(option.item) === key(pick!.item.name))?.when);
-      if (pick.counter && (pick !== usualPick || conditional)) counters.set(pick.item.id, pick.counter);
+      if (pick.counter && (pick !== usualPick || metaOf(pick.item).when)) counters.set(pick.item.id, pick.counter);
       // Explain the squishy-team demotion only when it changed the pick (armor pen was the habit / first option).
-      const habitual = [...funded].sort((a, b) => rank(a.item) - rank(b.item)).find((option) => rank(option.item) !== Infinity) || funded[0];
+      const habitual = favourite(options) || options[0];
       if (demoted && profile && penetration(habitual.item) && habitual.item.id !== pick.item.id && !counters.has(pick.item.id)) {
         counters.set(pick.item.id, `their team has little armor (no one stacking it) → ${pick.item.name} before ${habitual.item.name}`);
       }
-      if (pick === fallback.chosen && !mine && fallback.note && !counters.has(pick.item.id)) notes.set(pick.item.id, fallback.note);
-      // Held components picked an option the slot would not default to, and no heavy signal backs it: still the path step
-      // (finishing it uses that gold), but the card says the default is the stronger pick.
-      if (most > 0 && !counter && !carried && !mine && !pick.counter) {
-        const natural = defaultOf(unarmored(options)).chosen;
-        if (natural.item.id !== pick.item.id) started.set(pick.item.id, natural.item.name);
-      }
-      consumeOwned(pick.item, components, catalog);
-      planned.push(pick.item.id);
+      if (pick === chosen && !mine && note && !counters.has(pick.item.id)) notes.set(pick.item.id, note);
+      take(slot, pick.item);
     }
-    used.add(pick.item.id);
-    items.push(pick.item);
+    const items = slots.flatMap((slot) => picks.get(slot) || []);
+    // A displaced core item no later slot took (an owned item filled that slot) is never lost: it closes the path.
+    for (const id of displaced) {
+      const item = catalog.byId.get(id);
+      if (!item || used.has(id) || (!ownedIds.has(id) && conflict(id, inventory, planned, recipe))) continue;
+      used.add(id);
+      planned.push(id);
+      items.push(item);
+    }
+    return { picks, items, personal, counters, notes };
+  };
+
+  const fixed = new Map<Slot, CatalogItem>();
+  let result = build(fixed);
+  const holds = (slot: Slot) => { const pick = result.picks.get(slot); return Boolean(pick && ownedIds.has(pick.id)); };
+  // Rule 4: owned options the build names nowhere. The owned items it does name keep their slots first.
+  const placeOwned = () => {
+    const stray = slots.filter((slot) => slot.kind !== "boots" && !holds(slot)).flatMap((slot) => listed.get(slot)!.filter(({ item, owned, signal, heavy }) => owned && !result.items.includes(item)
+      // A heavy counter bought as its own step (insertCounter) stays an extra item: the slot keeps its step.
+      && !(heavy && signal && PATH_COUNTERS.has(signal))).map(({ item }) => ({ slot, item })))[0];
+    if (!stray) return;
+    for (const slot of slots) if (slot.kind !== "boots" && holds(slot)) fixed.set(slot, result.picks.get(slot)!);
+    fixed.set(stray.slot, stray.item);
+    result = build(fixed);
+    placeOwned();
+  };
+  placeOwned();
+  const invested = (item: CatalogItem | undefined, stock: Map<number, number>) => item ? consumeOwned(item, new Map(stock), catalog).value : 0;
+  // Rule 5: the step already under way.
+  if (underway && [...underway.slotItems.values()].includes(underway.id) && !result.items.some((item) => item.id === underway.id)) {
+    fixed.clear();
+    for (const slot of slots) {
+      const kept = listed.get(slot)!.find(({ item, owned }) => (owned || item.id === underway.id) && underway.slotItems.get(slot.id) === item.id);
+      if (kept) fixed.set(slot, kept.item);
+    }
+    result = build(fixed);
+    placeOwned();
   }
-  // A displaced core item no later slot took (an owned item filled that slot) is never lost: it closes the path.
-  for (const id of displaced) {
-    const item = catalog.byId.get(id);
-    if (!item || used.has(id) || ownedIds.has(id) || conflict(id, ownedCounts(active), planned, recipe)) continue;
-    used.add(id);
-    planned.push(id);
-    items.push(item);
+  // Rule 6: held components the build has no use for.
+  const started = new Map<number, string>();
+  for (let round = 0; round < slots.length; round++) {
+    const spare = new Map(inventory);
+    for (const item of [...result.items, ...claims.filter((claim) => !result.items.includes(claim))]) if (!ownedIds.has(item.id)) consumeOwned(item, spare, catalog);
+    const start = slots.filter((slot) => !fixed.has(slot) && !holds(slot) && !(slot.kind === "boots" && ownedBoots)).flatMap((slot) => {
+      const pick = result.picks.get(slot);
+      const best = listed.get(slot)!.filter(({ item, heavy, conditional }) => !conditional && !result.items.includes(item) && !yields(item, heavy, [])
+        && invested(item, spare) >= (slot.kind === "boots" ? 1 : COMMITTED_GOLD))
+        .sort((left, right) => invested(right.item, inventory) - invested(left.item, inventory))[0];
+      return best && invested(best.item, inventory) > invested(pick, inventory) ? [{ slot, item: best.item, over: pick, heavy: best.heavy }] : [];
+    })[0];
+    if (!start) break;
+    fixed.set(start.slot, start.item);
+    result = build(fixed);
+    // Still the path step (finishing it uses that gold), but the card says the default is the stronger pick.
+    if (start.over && !start.heavy && !result.items.includes(start.over)) started.set(start.item.id, start.over.name);
   }
-  return { items, personal, counters, notes, started };
+  const { items, personal, counters, notes } = result;
+  const core = new Set(slots.flatMap((slot) => slot.kind === "core" ? result.picks.get(slot)?.id ?? [] : []));
+  const slotItems = new Map([...result.picks].map(([slot, item]) => [slot.id, item.id]));
+  return { items, personal, counters, notes, started, core, slotItems };
 }
 
 /** Build-source priority: pinned > imported (League-client item set) > meta (curated top build) > history > inventory inference > default. */
@@ -1074,6 +1135,9 @@ function resolvePlan(
   bootsDefault: CatalogItem | null = null,
   meta: MetaContext | null = null,
   fits: (item: CatalogItem) => boolean = () => true,
+  /** The step the player is in the middle of (underwaySteps): it stays next. */
+  step: UnderwayStep | null = null,
+  claims: CatalogItem[] = [],
 ): BuildPlan {
   const ownedIds = new Set(active.items.map((item) => item.id));
   const ownedKeys = new Set(active.items.map((item) => key(item.name)));
@@ -1096,6 +1160,11 @@ function resolvePlan(
   const pinned = resolveNames(brief?.pinnedBuild || [], false);
   const imported = resolveNames(brief?.importedBuild?.items || [], true).filter(suits);
   const history = resolveNames(brief?.usualBuild || [], true).filter(suits);
+  // Held components lead the class default (or continue a finished build) only with COMMITTED_GOLD of pieces the default
+  // itself has no use for: a Giant's Belt bought for Heartsteel is not a start on Rylai's Crystal Scepter.
+  const spare = ownedCounts(active);
+  for (const item of [...claims, ...defaults]) if (!isOwned(item)) consumeOwned(item, spare, catalog);
+  const leadsDefaults = Boolean(underway && !defaults.some((item) => item.id === underway.item.id) && consumeOwned(underway.item, spare, catalog).value >= COMMITTED_GOLD);
   let source: LiveBuildPath["source"];
   let label: string;
   let phrase: string;
@@ -1109,7 +1178,7 @@ function resolvePlan(
     [source, items] = ["imported", imported];
     label = `${mobalytics ? "Mobalytics item set" : "League client item set"} · ${title}`;
     phrase = mobalytics ? "your Mobalytics build" : "your imported item set";
-  } else if (meta && (resolvedMeta = resolveMetaSlots(meta, active, catalog, brief, avoid, sold)).items.length) {
+  } else if (meta && (resolvedMeta = resolveMetaSlots(meta, active, catalog, brief, avoid, sold, step, claims)).items.length) {
     [source, items] = ["meta", resolvedMeta.items];
     // No entry for the player's role yet: the champion's build for another role, labelled ("researched for top").
     const builtFor = meta.entry.servedFor ? ` for ${roleName(meta.entry.role)}` : "";
@@ -1122,7 +1191,7 @@ function resolvePlan(
     [source, items] = ["history", history];
     label = games === 1 ? "From your last game" : `Your usual path (${games} games${winRate == null ? "" : `, ${Math.round(winRate <= 1 ? winRate * 100 : winRate)}% WR`})`;
     phrase = games === 1 ? "the build from your last game" : "your usual path";
-  } else if (underway) {
+  } else if (underway && (leadsDefaults || underway.item.id === defaults.find((item) => !isOwned(item))?.id)) {
     [source, items] = ["inventory", [underway.item, ...defaults.filter((item) => item.id !== underway.item.id)]];
     label = underway.via ? `Following your ${underway.via.name} → ${underway.item.name}` : `Following your ${underway.item.name} components`;
     phrase = "your in-progress path";
@@ -1140,6 +1209,9 @@ function resolvePlan(
       .filter((item): item is CatalogItem => Boolean(item && isCompletedItem(item) && !items.some((entry) => entry.id === item.id)))
       .map((item) => [item.id, item])).values()];
     const pending = items.filter((item) => !isOwned(item));
+    const midway = pending.findIndex((item) => item.id === step?.id);
+    const front = pending.findIndex((item) => !isUpgradedBootsItem(item));
+    if (midway > front) pending.splice(front, 0, ...pending.splice(midway, 1));
     // Finish what you started: a later top-build item with 1000g+ of owned components (e.g. Last Whisper toward Lord
     // Dominik's Regards) moves ahead of the next item when that one has less invested, instead of leaving the gold idle.
     const firstItem = pending.find((item) => !isUpgradedBootsItem(item));
@@ -1191,14 +1263,14 @@ function resolvePlan(
     return listed.length > 0 && listed.every((option) => option.when) && !signalHeavy(meta.profile, optionSignal(listed[0]));
   };
   if ((source === "pinned" || source === "imported" || source === "meta" || source === "history") && items.every(settled)) {
-    for (const item of [...(underway ? [underway.item] : []), ...defaults]) {
+    for (const item of [...(leadsDefaults ? [underway!.item] : []), ...defaults]) {
       if (items.some((entry) => entry.id === item.id) || isOwned(item) || sold.has(item.id) || metaRefuses(item)) continue;
       if (conflict(item.id, stock, planned, recipe)) continue;
       items.push(item);
       planned.push(item.id);
       continuation.add(item.id);
     }
-    if (continuation.size) label = `${label} · then ${underway ? `your ${underway.item.name}` : "Rift Lens defaults"}`;
+    if (continuation.size) label = `${label} · then ${leadsDefaults ? `your ${underway!.item.name}` : "Rift Lens defaults"}`;
   }
   items = items.slice(0, 8);
   let marked = false;
@@ -1227,6 +1299,9 @@ function resolvePlan(
     counters: source === "meta" && resolvedMeta ? resolvedMeta.counters : new Map(),
     notes: source === "meta" && resolvedMeta ? resolvedMeta.notes : new Map(),
     started: source === "meta" && resolvedMeta ? resolvedMeta.started : new Map(),
+    slotItems: source === "meta" && resolvedMeta ? resolvedMeta.slotItems : new Map(),
+    core: source === "meta" && resolvedMeta ? resolvedMeta.core
+      : new Set((source === "default" || source === "inventory") && defaults.length && !active.items.some((item) => { const owned = catalog.byId.get(item.id); return Boolean(owned && isCompletedItem(owned)); }) ? [items.find((item) => !isBootsItem(item))?.id ?? 0] : []),
   };
 }
 
@@ -1254,6 +1329,9 @@ function isConsumable(item: LiveItem, catalog: Catalog) {
   return (catalog.byId.get(item.id)?.tags || []).includes("Consumable") || /potion|biscuit|elixir/i.test(item.name);
 }
 
+/** A jungle companion or a support quest item (Data Dragon tags): it does its job by being kept, so it is never the thing to sell. */
+const isRoleItem = (item: CatalogItem) => Boolean(item.tags?.some((tag) => tag === "Jungle" || tag === "GoldPer")) && item.cost < 1000;
+
 /** True when buying `target` uses up an owned component, which frees its slot: no sale is needed. */
 function freesSlot(target: CatalogItem, active: LiveGameSnapshot["activePlayer"], catalog: Catalog) {
   return consumeOwned(target, ownedCounts(active), catalog).slots > 0;
@@ -1276,7 +1354,7 @@ function buildSwapPlan(
   const sellable = inventory.filter((item) => {
     const catalogItem = catalog.byId.get(item.id);
     // Unknown to the catalog (a rune's Biscuit, an unmapped id): no sell value, so never a sale (use it instead).
-    if (!catalogItem || isConsumable(item, catalog)) return false;
+    if (!catalogItem || isConsumable(item, catalog) || isRoleItem(catalogItem)) return false;
     if (targetTree.has(item.id) || protectedIds.has(item.id)) return false;
     if (/ward|lens|potion|elixir/i.test(item.name)) return false;
     if (catalogItem && isUpgradedBootsItem(catalogItem) || /\bboots\b/i.test(item.name)) return false;
@@ -1302,7 +1380,7 @@ function buildSwapPlan(
   if (!sellItem) return null;
 
   const soldCatalogItem = catalog.byId.get(sellItem.id);
-  const sellValue = soldCatalogItem?.sellValue || Math.round((soldCatalogItem?.cost || 0) * 0.7);
+  const sellValue = soldCatalogItem?.sellValue ?? Math.round((soldCatalogItem?.cost || 0) * 0.7);
   const availableGoldAfterSale = Math.floor(active.currentGold) + sellValue;
   const affordable = availableGoldAfterSale >= target.cost;
   const isLowCommitmentSlot = Boolean(starter || component);
@@ -1447,7 +1525,8 @@ function buildRecommendations(
   // New on this champion (lib/player-profile.ts, < NEW_CHAMPION_GAMES complete games): the history was built while
   // learning and never shapes the build; pinned > imported > top build > defaults.
   if (brief?.newOnChampion && brief.usualBuild) brief = { ...brief, usualBuild: null, usualBuildGames: 0 };
-  const owned = new Set(active.items.map((item) => key(item.name)));
+  // By the reported name and the catalog's: a Seraph's Embrace is an owned Archangel's Staff.
+  const owned = new Set(active.items.flatMap((item) => [key(item.name), key(catalog.byId.get(item.id)?.name || item.name)]));
   // Counter-build signals come from the enemies' estimated stats (lib/enemy-stats.ts). Without Data Dragon stats only the
   // trait-based burst check below remains.
   const biggestThreat = enemies[0];
@@ -1587,12 +1666,14 @@ function buildRecommendations(
     threat("hpStack")(hpAnswer, "situational",
       `${profile.hpStack.reasons[0]} (estimated) → ${dmg === "ap" || dmg === "tank" ? "%-health damage" : "%-health or armor-shred damage"} for long fights.`, "Best when fights last long enough to apply repeated damage.");
   }
-  const healLevel = counterLevel(profile, "healing");
+  // One finished anti-heal item is enough: Grievous Wounds does not stack.
+  const healLevel = ownedCompleted.some((item) => answersSignal(item, "healing")) ? null : counterLevel(profile, "healing");
   if (profile && healLevel) {
     const heavy = healLevel === "act";
     // AD: Executioner's Calling is the cheap first step; it builds into Mortal Reminder (crit) or Chempunk Chainsword.
     // Chempunk is outside the Last Whisper group, so it stays buyable when Lord Dominik's locks Mortal Reminder out.
-    const antiHeal = dmg === "tank" ? ["Thornmail"] : dmg === "ap" ? ["Oblivion Orb", "Morellonomicon"]
+    // AP: the cheap Oblivion Orb answers some healing; heavy healing is worth the finished item (its first piece is the Orb).
+    const antiHeal = dmg === "tank" ? ["Thornmail"] : dmg === "ap" ? (heavy ? ["Morellonomicon", "Oblivion Orb"] : ["Oblivion Orb", "Morellonomicon"])
       : adMarksman ? ["Mortal Reminder"] : critUser ? ["Mortal Reminder", "Chempunk Chainsword"] : ["Chempunk Chainsword", "Mortal Reminder"];
     threat("healing")(antiHeal, "situational",
       `${heavy ? "Heavy" : "Some"} healing: ${profile.healing.reasons[0]}${heavy ? " → anti-heal is worth it." : "."}`,
@@ -1639,7 +1720,8 @@ function buildRecommendations(
   const pickCounter = (choice: { names: string[]; signal?: CounterSignal }, planned: number[] | null = null): CatalogItem | null => {
     const signal = choice.signal;
     const research = signal && RESEARCH_COUNTERS.has(signal) && metaEntry
-      ? metaEntry.slots.filter((slot) => slot.kind !== "boots").flatMap((slot) => slot.options).filter((option) => optionSignal(option) === signal).map((option) => option.item)
+      ? metaEntry.slots.filter((slot) => slot.kind !== "boots").flatMap((slot) => slot.options)
+        .filter((option) => { const item = catalogChoice(catalog, [option.item]); return item && answeredSignal(item, optionSignal(option), profile) === signal; }).map((option) => option.item)
       : [];
     const tagged = signal ? [...catalog.byId.values()].filter((item) => isCompletedItem(item) && penetrationFor(item, signal) > 0)
       .sort((a, b) => penetrationFor(b, signal) - penetrationFor(a, signal) || a.cost - b.cost || a.id - b.id).map((item) => item.name) : [];
@@ -1649,14 +1731,17 @@ function buildRecommendations(
     };
     return catalogChoice(catalog, buyable([...new Set([...research, ...preferredFirst(choice.names), ...tagged])]).filter(free), avoid);
   };
+  // The class default path: the primary choices, then the defensive and situational ones. Owning any of a choice's items fills
+  // it (Horizon Focus is not followed by its own alternative, Luden's Echo).
   const defaults: CatalogItem[] = [];
   const writtenReason = new Map<string, Choice>();
-  for (const choice of choices) {
-    if (choice.threat) continue;
+  const classChoices = choices.filter((choice) => !choice.threat);
+  for (const choice of [...classChoices.filter((entry) => entry.priority === "primary"), ...classChoices.filter((entry) => entry.priority !== "primary")]) {
     const item = resolveChoice(choice);
     if (!item) continue;
     if (!writtenReason.has(key(item.name))) writtenReason.set(key(item.name), choice);
-    if (choice.priority === "primary" && !defaults.some((entry) => entry.id === item.id)) defaults.push(item);
+    const filled = choice.names.some((name) => owned.has(key(catalogChoice(catalog, [name])?.name)));
+    if (!filled && !defaults.some((entry) => entry.id === item.id)) defaults.push(item);
   }
   const metaLeads = Boolean(metaEntry && !brief?.pinnedBuild?.length && !brief?.importedBuild?.items.length);
   // Inventory inference leans toward the player's own paths, highest-priority source first. Under the top build, the usual
@@ -1682,7 +1767,16 @@ function buildRecommendations(
   const bootsSignal = signalHeavy(profile, "mrBoots") ? "mrBoots" as const : signalHeavy(profile, "armorBoots") ? "armorBoots" as const : null;
   const bootsDefault = catalogChoice(catalog, bootsSignal === "mrBoots" ? ["Mercury's Treads"] : bootsSignal === "armorBoots" ? ["Plated Steelcaps"]
     : isMarksman && !apBuild ? ["Berserker's Greaves"] : apBuild ? ["Sorcerer's Shoes"] : isEnchanter ? ["Ionian Boots of Lucidity"] : ["Plated Steelcaps", "Mercury's Treads"], avoid);
-  const plan = resolvePlan(active, catalog, brief, defaults, underway, avoid, sold, bootsDefault, metaEntry ? { entry: metaEntry, profile, fits, critScaling: self.data.critScaling } : null, fits);
+  const gameKey = game ? `${game.id}:${key(active.champion)}` : "";
+  const before = underwaySteps.get(gameKey);
+  const beforeItem = before && catalog.byId.get(before.id);
+  const step = beforeItem && !active.items.some((item) => item.id === before.id) && investedValue(beforeItem, active, catalog) >= COMMITTED_GOLD ? before : null;
+  const claims = choices.flatMap((choice) => {
+    const item = choice.threat && choice.signal && PATH_COUNTERS.has(choice.signal) && counterLevel(profile, choice.signal) === "act" ? pickCounter(choice) : null;
+    return item && isCompletedItem(item) && !owned.has(key(item.name)) && !sold.has(item.id) ? [item] : [];
+  });
+  const plan = resolvePlan(active, catalog, brief, defaults, underway, avoid, sold, bootsDefault, metaEntry ? { entry: metaEntry, profile, fits, critScaling: self.data.critScaling } : null, fits, step, claims);
+  if (step) plan.core.add(step.id);
   if (bootsSignal && bootsDefault && plan.boots?.id === bootsDefault.id && !plan.counters.has(bootsDefault.id)) plan.counters.set(bootsDefault.id, signalReason(profile!, bootsSignal));
   // Heavy signal beats habit (as in resolveMetaSlots): a heavy armor / MR / healing counter that nothing owned or planned
   // already answers takes the first path slot that is not started yet (no gold in its components once the earlier steps
@@ -1693,11 +1787,19 @@ function buildRecommendations(
     for (const choice of choices) {
       const signal = choice.signal;
       if (!choice.threat || !signal || !PATH_COUNTERS.has(signal) || counterLevel(profile, signal) !== "act") continue;
-      if ([...ownedItems, ...plan.next].some((entry) => answersSignal(entry, signal))) continue;
+      // A held component (Oblivion Orb) is a start on the counter, not the counter: the step stays until the item is done.
+      if ([...ownedItems.filter(isCompletedItem), ...plan.next].some((entry) => answersSignal(entry, signal))) continue;
       const item = pickCounter(choice, plan.next.map((entry) => entry.id));
-      if (!item || owned.has(key(item.name)) || sold.has(item.id)) continue;
+      // A build step is a finished item: a component is only ever a piece of one.
+      if (!item || !isCompletedItem(item) || owned.has(key(item.name)) || sold.has(item.id) || plan.next.some((entry) => entry.id === item.id)) continue;
       insertCounter(plan, item, signalReason(profile!, signal), active, catalog, heavySignals);
     }
+  }
+  const doing = plan.next.find((item) => !isUpgradedBootsItem(item));
+  if (game) {
+    if (doing && investedValue(doing, active, catalog) >= COMMITTED_GOLD) underwaySteps.set(gameKey, { id: doing.id, slotItems: plan.slotItems });
+    else underwaySteps.delete(gameKey);
+    while (underwaySteps.size > 8) underwaySteps.delete(underwaySteps.keys().next().value!);
   }
   const saleGuard = protectedFromSale(plan, catalog);
   const pathKeys = new Set(plan.path.steps.map((step) => key(step.item)));
@@ -1781,7 +1883,7 @@ function buildRecommendations(
       reason,
       trigger: `${swapPrefix}${trigger}`,
       usageTip: usageTip(active.champion, item),
-      nextStep: needsSale ? null : fullInventory ? wholeItemStep(item, active, catalog) : purchaseStep(item, active, catalog),
+      nextStep: needsSale ? null : purchaseStep(item, active, catalog),
       swapPlan,
     });
   };
@@ -1954,6 +2056,14 @@ function penetrationFor(item: CatalogItem, signal: CounterSignal) {
 /** The signal a top-build option answers: the item's own mapping first, then the option's condition (as the review reads it). */
 const optionSignal = (option: { item: string; when?: string | null; condition?: string | null }) => counterSignalFor(option.item) ?? counterSignalFor(option.item, option.when, option.condition);
 
+/**
+ * A condition's wording alone does not make an item anti-heal: Endless Hunger "for sustain" heals its owner. Only an item
+ * whose text applies Grievous Wounds answers healing (kept when there is no text to read). Likewise an item whose only resist is magic resist (Banshee's Veil)
+ * does not answer burst that is all physical (Zed).
+ */
+const answeredSignal = (item: CatalogItem, signal: CounterSignal | null, profile?: EnemyProfile | null) => signal === "healing" && appliesGrievousWounds(item) === false ? null
+  : signal === "burstThreat" && profile?.burstThreat.physical && item.tags?.includes("SpellBlock") && !item.tags.includes("Armor") ? null : signal;
+
 /** True when an item already answers a signal: its counter mapping, or (armor / MR) a completed item with percent penetration. */
 function answersSignal(item: CatalogItem, signal: CounterSignal) {
   if (counterSignalFor(item.name) === signal) return true;
@@ -1968,16 +2078,21 @@ function answersSignal(item: CatalogItem, signal: CounterSignal) {
  */
 function insertCounter(plan: BuildPlan, item: CatalogItem, reason: string, active: LiveGameSnapshot["activePlayer"], catalog: Catalog, heavySignals: CounterSignal[] = []) {
   const stock = ownedCounts(active);
-  // Never ahead of another counter already on the path, nor (top build) ahead of an un-started core item: the top build's
-  // own slots already placed the counters it lists; this only finds room for one it could not place.
-  const coreNames = new Set((plan.meta?.slots || []).filter((slot) => slot.kind === "core").flatMap((slot) => slot.options.filter((option) => !option.when).map((option) => key(option.item))));
-  const keep = (step: CatalogItem) => isUpgradedBootsItem(step) || plan.counters.has(step.id) || coreNames.has(key(step.name))
+  // The counter's own pieces are not a start on another step (an Amplifying Tome bought for Morellonomicon).
+  consumeOwned(item, stock, catalog);
+  // Never ahead of another counter already on the path, nor ahead of an un-started core item: the top build's own slots
+  // already placed the counters it lists; this only finds room for one it could not place.
+  const keep = (step: CatalogItem) => isUpgradedBootsItem(step) || plan.counters.has(step.id) || plan.core.has(step.id)
     || heavySignals.some((signal) => answersSignal(step, signal));
   let at = plan.next.length;
   for (const [index, step] of plan.next.entries()) {
     const invested = consumeOwned(step, stock, catalog).value;
     if (!keep(step) && invested === 0) { at = index; break; }
   }
+  // Finish what you started (as in resolvePlan): 1000g+ of its own components held, more than the next item has.
+  const first = plan.next.findIndex((step) => !isUpgradedBootsItem(step));
+  const own = investedValue(item, active, catalog);
+  if (first >= 0 && own >= 1000 && own > investedValue(plan.next[first], active, catalog)) at = Math.min(at, first);
   // Full inventory and the counter frees no slot itself: the in-progress step whose purchase frees one (two or more held
   // components) comes first, so the path reads "finish X, then the counter" like the card does.
   const full = active.items.filter(inSlot).length >= 6;
@@ -2032,11 +2147,11 @@ function fullInventoryAdvice(item: CatalogItem, plan: BuildPlan, active: LiveGam
     .filter((entry) => inSlot(entry) && !targetTree.has(entry.id) && !/ward|lens|potion|elixir/i.test(entry.name))
     .map((entry) => ({ entry, info: catalog.byId.get(entry.id) }))
     // An item kept as a counter to this enemy team is never the one to sell for another item.
-    .filter(({ info }) => info && !isUpgradedBootsItem(info) && !plan.counters.has(info.id))
+    .filter(({ info }) => info && !isUpgradedBootsItem(info) && !isRoleItem(info) && !plan.counters.has(info.id))
     .sort((a, b) => Number(isCompletedItem(a.info!)) - Number(isCompletedItem(b.info!)) || a.info!.cost - b.info!.cost);
   const sell = candidates[0];
   if (!sell) return `Inventory full: replace your least useful completed item with ${item.name}.`;
-  const value = sell.info!.sellValue || Math.round(sell.info!.cost * 0.7);
+  const value = sell.info!.sellValue ?? Math.round(sell.info!.cost * 0.7);
   const forItem = plan.next.find((step) => step.id !== item.id && recipeContains(step, sell.entry.id, catalog));
   return `Inventory full and every slot is on your build path: to fit ${item.name}, sell ${sell.entry.name} (+${value}g)${forItem ? ` instead of finishing ${forItem.name}` : ""}.`;
 }
@@ -2141,7 +2256,7 @@ function buildMobilityRecommendation(active: LiveGameSnapshot["activePlayer"], c
         : item.name === "Mercury's Treads"
           ? "Tenacity shortens many disables, but it does not help against knock-ups or suppression."
           : "Use the movement upgrade to reach safer angles before the fight starts.",
-    nextStep: needsSale ? null : fullInventory ? wholeItemStep(item, active, catalog) : purchaseStep(item, active, catalog),
+    nextStep: needsSale ? null : purchaseStep(item, active, catalog),
     swapPlan,
   };
 }
@@ -2371,17 +2486,29 @@ function buildDeathMoment(input: {
   const goldNow = Math.max(0, Math.floor(active.currentGold));
 
   const owned = ownedCounts(active);
-  const state = { gold: goldNow, slots: active.items.filter(inSlot).length, owned: new Map(owned), bought: [] as number[] };
+  const state = shopperOf(active);
   // Follows recommendations[0] (the next build-path step) whenever it is a buy.
   // A swap on top (full inventory): the first buy that is a path step, never an off-path card further down.
   const primary = input.recommendations[0]?.action === "buy" ? input.recommendations[0]
     : input.recommendations.find((entry) => entry.action === "buy" && input.pathAhead.includes(entry.itemId));
   const target = primary ? catalog.byId.get(primary.itemId) || catalogChoice(catalog, [primary.item]) : null;
   // Each goal's costNow credits only the owned components still unclaimed when its purchases are planned: an earlier
-  // goal's buy uses up (or reserves) shared components (a Long Sword spent on Death's Dance no longer discounts Guardian
-  // Angel), so crediting every goal against the full inventory made spendNow exceed costNow.
-  const stockAt = new Map<number, Map<number, number>>();
-  const plan = (item: CatalogItem, limit: number) => { if (!stockAt.has(item.id)) stockAt.set(item.id, new Map(state.owned)); return planPurchases(item, state, catalog, limit); };
+  // goal's buy uses up shared components, and an unfinished goal keeps the ones it needs (a Long Sword spent on Death's
+  // Dance no longer discounts Guardian Angel), so crediting every goal against the full inventory made spendNow exceed costNow.
+  const costAt = new Map<number, number>();
+  const plan = (item: CatalogItem, limit: number) => {
+    const free = new Map(state.owned);
+    for (const [id, count] of state.reserved || []) free.set(id, (free.get(id) || 0) - count);
+    if (!costAt.has(item.id)) costAt.set(item.id, shopBuy(item, free, catalog).cost);
+    const buys = planPurchases(item, state, catalog, limit);
+    if (!buys.some((buy) => buy.itemId === item.id)) {
+      const kept = shopBuy(item, state.owned, catalog).left;
+      const reserved = new Map(state.reserved);
+      for (const [id, count] of state.owned) if (count > (kept.get(id) || 0)) reserved.set(id, Math.max(reserved.get(id) || 0, count - (kept.get(id) || 0)));
+      state.reserved = reserved;
+    }
+    return buys;
+  };
   const buyNow = target ? plan(target, 4) : [];
   const boots = input.mobility?.action === "buy" && input.mobility.itemId !== target?.id ? catalog.byId.get(input.mobility.itemId) : null;
   if (boots) buyNow.push(...plan(boots, 1));
@@ -2398,7 +2525,7 @@ function buildDeathMoment(input: {
   // What the components are for: finishing cost with owned parts credited, minus what this trip spends on it.
   const goal = (item: CatalogItem | null | undefined, rec: LiveRecommendation | null | undefined): LiveDeathMoment["goals"][number] | null => {
     if (!item) return null;
-    const costNow = Math.max(0, item.cost - consumeOwned(item, new Map(stockAt.get(item.id) || owned), catalog).value);
+    const costNow = costAt.get(item.id) ?? shopBuy(item, owned, catalog).cost;
     const mine = buyNow.filter((buy) => buy.itemId === item.id || buy.forItem === item.name);
     const spendNow = mine.reduce((sum, buy) => sum + buy.cost, 0);
     const next = !mine.length && rec?.nextStep ? rec.nextStep : null;
@@ -2540,6 +2667,9 @@ function steadyProfile(gameId: string, time: number, profile: EnemyProfile): Ene
       const stronger = LEVEL_RANK[before.level] - LEVEL_RANK[now.level] || before.score - now.score;
       if (stronger > 0) (steady as Record<string, unknown>)[signal] = before;
     }
+    // Heavy burst that was not all physical stays so: which threats are fed enough to count comes and goes.
+    const burst = previous.profile.burstThreat;
+    if (burst.level === "heavy" && !burst.physical && steady.burstThreat.physical) steady.burstThreat = { ...steady.burstThreat, physical: false };
     if (Math.abs(profile.physicalShare.share - previous.profile.physicalShare.share) < SHARE_DEAD_BAND) steady.physicalShare = previous.profile.physicalShare;
   }
   steadyProfiles.set(gameId, { time, profile: steady });
@@ -2547,9 +2677,69 @@ function steadyProfile(gameId: string, time: number, profile: EnemyProfile): Ene
   return steady;
 }
 
-/** Forget what earlier samples of every game taught (steady signals, slotted boots): tests that reuse one roster. */
+type SeenPlayer = { opening: string | null; names: Map<string, number>; champion: string; items: RawItem[] | null };
+const playerStore = globalThis as typeof globalThis & { __riftLensPlayersV1?: Map<string, { time: number; players: Map<string, SeenPlayer> }> };
+const seenPlayers = playerStore.__riftLensPlayersV1 ??= new Map();
+/** A champion name first read this early in the game is the player's own: nobody has possessed or stolen anything yet. */
+const OPENING_SECONDS = 30;
+
+/**
+ * Every player as the champion they picked. Riot renames a player whose champion takes another form: Viego while he
+ * possesses a body (with that body's items), Sylas under a stolen transformation, Neeko in disguise ("Sight Ward",
+ * "Blue Caster Minion" too). Read as is, one such poll swapped the player's whole build, and a possessed body's items counted
+ * twice in the enemy signals, which stay latched for the game. The champion is the name read as the game opened, else the
+ * champion seen most often; while the name is another one, items that are that champion's do not replace the player's own.
+ * An item list Riot could not answer (`{ error }`) reads as the last one it did. `disguised` = shown as another champion.
+ */
+function settlePlayers(gameId: string, time: number, players: RawPlayer[], index: ChampionIndex | null): { players: RawPlayer[]; disguised: Set<RawPlayer> } {
+  let game = seenPlayers.get(gameId);
+  if (!game || time < game.time - 5) {
+    game = { time, players: new Map() };
+    seenPlayers.set(gameId, game);
+    while (seenPlayers.size > 4) seenPlayers.delete(seenPlayers.keys().next().value!);
+  }
+  game.time = time;
+  const rows = players.map((player, at) => {
+    const id = player.riotId || player.summonerName || `${player.team}:${at}`;
+    let seen = game.players.get(id);
+    const shown = player.championName || "";
+    const real = Boolean(shown) && (!index?.size || Boolean(championEntry(index, shown)));
+    if (!seen) game.players.set(id, seen = { opening: real && time <= OPENING_SECONDS ? shown : null, names: new Map(), champion: "", items: null });
+    if (real) seen.names.set(shown, (seen.names.get(shown) || 0) + 1);
+    const usual = [...seen.names].reduce<[string, number] | null>((best, entry) => !best || entry[1] > best[1] ? entry : best, null);
+    const champion = seen.opening || usual?.[0] || shown;
+    // First seen in another form (the app started mid-game): the signals latched from the wrong champion go.
+    if (seen.champion && seen.champion !== champion) steadyProfiles.delete(gameId);
+    seen.champion = champion;
+    return { player, seen, shown, champion };
+  });
+  const shared = (left: RawItem[], right: RawItem[]) => {
+    const pool = left.map((item) => num(item.itemID));
+    return right.filter((item) => { const found = pool.indexOf(num(item.itemID)); if (found >= 0) pool.splice(found, 1); return found >= 0; }).length;
+  };
+  const disguised = new Set<RawPlayer>();
+  const settled = rows.map(({ player, seen, shown, champion }) => {
+    const listed = Array.isArray(player.items) ? player.items : null;
+    const hidden = !sameName(shown, champion);
+    const body = hidden && listed && seen.items ? rows.find((row) => row.seen !== seen && sameName(row.champion, shown)) : undefined;
+    const borrowed = Boolean(body && shared(listed!, Array.isArray(body.player.items) ? body.player.items : []) > shared(listed!, seen.items!));
+    if (listed && !borrowed) seen.items = listed;
+    const out = { ...player, championName: champion || player.championName, items: borrowed || !listed ? seen.items || [] : listed };
+    if (hidden) disguised.add(out);
+    return out;
+  });
+  return { players: settled, disguised };
+}
+
+/** Per game and champion: the build step under way at the last sample (resolveMetaSlots rule 5). */
+const underwaySteps = new Map<string, UnderwayStep>();
+
+/** Forget what earlier samples of every game taught (players, steady signals, slotted boots): tests that reuse one roster. */
 export function resetGameMemory() {
+  seenPlayers.clear();
   steadyProfiles.clear();
+  lastBriefs.clear();
+  underwaySteps.clear();
   resetBootsSlot();
 }
 
@@ -2613,15 +2803,8 @@ function swiftplayStart(active: LiveGameSnapshot["activePlayer"], catalog: Catal
   const asOwned = (item: CatalogItem): LiveItem => ({ id: item.id, name: item.name, count: 1, price: item.cost, description: "" });
   const buys = [{ itemId: pet.id, item: pet.name, cost: pet.cost }];
   const target = plan.next[0];
-  let after = { ...active, currentGold: active.currentGold - pet.cost, items: [...active.items, asOwned(pet)] };
-  while (target && buys.length < 4) {
-    const step = purchaseStep(target, after, catalog);
-    const item = step?.affordable && step.cost > 0 ? catalog.byId.get(step.itemId) : undefined;
-    if (!step || !item) break;
-    buys.push({ itemId: item.id, item: item.name, cost: step.cost });
-    after = { ...after, currentGold: after.currentGold - step.cost, items: [...after.items, asOwned(item)] };
-    if (item.id === target.id) break;
-  }
+  const after = shopperOf({ ...active, currentGold: active.currentGold - pet.cost, items: [...active.items, asOwned(pet)] });
+  if (target) buys.push(...planPurchases(target, after, catalog, 3).map((buy) => ({ itemId: buy.itemId, item: buy.item, cost: buy.cost })));
   const rest = buys.slice(1).map((entry) => entry.item);
   return {
     itemId: pet.id, item: pet.name, cost: buys.reduce((sum, entry) => sum + entry.cost, 0), description: pet.description || "",
@@ -2686,8 +2869,11 @@ function bootsSlotItem(gameId: string, time: number, active: LiveGameSnapshot["a
   return boots ? { id: boots.id, name: boots.name, count: 1, price: boots.price, description: boots.description || "", bootsSlot: true } : null;
 }
 
+/** A list Riot's Live Client could not answer comes as `{ error }` (seen for items): it reads as an empty one, entries included. */
+const listOf = <T,>(value: T[] | null | undefined): T[] => Array.isArray(value) ? value.filter((entry) => Boolean(entry) && typeof entry === "object") : [];
+
 export function liveGameId(raw: RawLiveData) {
-  const roster = (raw.allPlayers || []).map((player) => player.riotId || player.summonerName || "").sort().join("|");
+  const roster = listOf(raw.allPlayers).map((player) => player.riotId || player.summonerName || "").sort().join("|");
   return createHash("sha1").update(roster).digest("hex").slice(0, 16);
 }
 
@@ -2718,7 +2904,11 @@ function recentEvents(events: RawEvent[], active: LivePlayer, sideOf: (name?: st
   }).slice(-8).reverse();
 }
 
+/** The last brief that loaded, per game: a slow or failed read keeps it, instead of dropping the pinned build for one poll. */
+const lastBriefs = new Map<string, PlayerBrief | null>();
+
 async function loadBriefSafely(
+  gameId: string,
   loadBrief: NormalizeOptions["loadBrief"],
   champion: string,
   enemyChampions: string[],
@@ -2727,12 +2917,16 @@ async function loadBriefSafely(
   if (!loadBrief) return null;
   try {
     // Never let memory stall the 2.5s poll.
-    return await Promise.race([
+    const loaded = await Promise.race([
       loadBrief(champion, enemyChampions, laneOpponent),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-    ]) || null;
+      new Promise<"late">((resolve) => setTimeout(() => resolve("late"), 1500)),
+    ]);
+    if (loaded === "late") return lastBriefs.get(`${gameId}:${champion}`) || null;
+    lastBriefs.set(`${gameId}:${champion}`, loaded || null);
+    while (lastBriefs.size > 4) lastBriefs.delete(lastBriefs.keys().next().value!);
+    return loaded || null;
   } catch {
-    return null;
+    return lastBriefs.get(`${gameId}:${champion}`) || null;
   }
 }
 
@@ -2752,27 +2946,29 @@ export const isSpectating = (raw: RawLiveData) => Boolean(raw.activePlayer && "e
 
 export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOptions = {}): Promise<LiveGameSnapshot> {
   if (isSpectating(raw)) throw new Error(SPECTATOR_MESSAGE);
-  const rawPlayers = raw.allPlayers || [];
+  const catalogs = await loadCatalog();
+  const index = await loadChampionIndex(catalogs.version);
+  // Copies: `raw` belongs to the caller (the raw capture still has to write it as Riot sent it).
+  const { players: rawPlayers, disguised } = settlePlayers(liveGameId(raw), num(raw.gameData?.gameTime), listOf(raw.allPlayers), index);
+  for (const player of rawPlayers) player.items = listOf(player.items).map((item) => ({ ...item }));
   const activeRaw = rawPlayers.find((player) => sameName(player.riotId, raw.activePlayer?.riotId))
     || rawPlayers.find((player) => sameName(player.summonerName, raw.activePlayer?.summonerName))
     || rawPlayers.find((player) => sameName(player.riotId?.split("#")[0], raw.activePlayer?.summonerName));
   if (!activeRaw) throw new Error("The live API responded, but Rift Lens could not identify the active player.");
 
-  // Riot's Live Client sometimes answers a player's items with `{ "error": "Unable to find player" }` instead of a list
-  // (seen in a 2026-11-09 game): that player is treated as owning nothing rather than the whole sample failing.
-  for (const player of rawPlayers) if (!Array.isArray(player.items)) player.items = [];
   // This game's prices (Swiftplay sells some items at its own prices and recipes). The mode name, and as a check that
   // does not depend on it, the game's own item ids: only Swiftplay reports its 32xxxx item copies.
   const swiftplayItems = rawPlayers.some((player) => (player.items || []).some((item) => SWIFTPLAY_COPY.test(String(item.itemID))));
   const priceRuleset = rulesetFor(raw.gameData) === "swiftplay" || (rulesetFor(raw.gameData) && swiftplayItems) ? "swiftplay" : rulesetFor(raw.gameData);
-  const catalog = catalogFor(await loadCatalog(), priceRuleset);
+  const catalog = catalogFor(catalogs, priceRuleset);
   // Game modes report some items under mode-copy ids (Swiftplay Thornmail = 323075 for 3075). Map them back to the
   // catalog item so ownership, path steps, sell values and "never sell your own build" checks see the real item.
   for (const player of rawPlayers) {
     for (const item of player.items || []) {
       const id = num(item.itemID);
       if (!id || catalog.byId.has(id)) continue;
-      const alias = catalog.aliases?.get(id);
+      // The player's own Seraph's Embrace is the build's Archangel's Staff; an enemy's keeps its id (and its bigger stats).
+      const alias = catalog.aliases?.get(id) ?? (player === activeRaw ? catalog.evolved?.get(id) : undefined);
       if (alias) { item.itemID = alias; continue; }
       const base = id >= 100000 ? catalog.byId.get(id % 10000) : undefined;
       const named = item.displayName ? catalog.byName.get(key(item.displayName)) : undefined;
@@ -2782,7 +2978,6 @@ export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOpti
   }
   // Exclusive item groups for this patch: disk cache or a background CommunityDragon fetch; never awaited by the poll.
   if (!catalog.fallback) void ensureItemGroups(catalog.version, (id) => catalog.byId.has(id));
-  const index = await loadChampionIndex(catalog.version);
   // Champion traits for this patch (lib/champion-traits.ts): disk cache or a background CommunityDragon fetch, this
   // game's champions first; never awaited by the poll (the bundled table answers meanwhile).
   if (!catalog.fallback) void ensureChampionTraits(catalog.version, index, rawPlayers.map((player) => player.championName || ""));
@@ -2821,7 +3016,7 @@ export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOpti
     : { basis: "highest-threat" as const, note: "No enemy shared the inferred position, so this card shows the highest-ranked enemy threat." };
   const [championContext, playerBrief, enemyStatsData] = await Promise.all([
     loadChampionContext(catalog.version, activePlayer.champion, index),
-    loadBriefSafely(options.loadBrief, activePlayer.champion, enemies.map((enemy) => enemy.champion), positionOpponent?.champion || null),
+    loadBriefSafely(liveGameId(raw), options.loadBrief, activePlayer.champion, enemies.map((enemy) => enemy.champion), positionOpponent?.champion || null),
     // Cached per version after the first load; a slow first fetch must not stall the poll (the next poll retries).
     catalog.fallback ? null : Promise.race([
       loadEnemyStatsData(catalog.version),
@@ -2832,8 +3027,10 @@ export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOpti
   // the inventory (enemy profile's item gold, recommendations, death shop, recorder).
   const baseMoveSpeed = enemyStatsData ? championBase(enemyStatsData, activePlayer.champion)?.moveSpeed ?? null : null;
   const runeBonuses = catalog.fallback ? new Map<string, number>() : await runeBootsBonuses(catalog.version);
-  const runeBonus = (rawActive.fullRunes?.generalRunes || []).reduce((sum, rune) => sum + (runeBonuses.get(key(rune.displayName || "")) || 0), 0);
-  const hiddenBoots = bootsSlotItem(liveGameId(raw), num(raw.gameData?.gameTime), activePlayer, stats, catalog, baseMoveSpeed, rulesetFor(raw.gameData) === "sr", runeBonus);
+  const runeBonus = listOf(rawActive.fullRunes?.generalRunes).reduce((sum, rune) => sum + (runeBonuses.get(key(rune.displayName || "")) || 0), 0);
+  // In another champion's form the move speed is that champion's: it says nothing about the player's boots.
+  const ownStats = disguised.has(activeRaw) ? { ...stats, moveSpeed: 0 } : stats;
+  const hiddenBoots = bootsSlotItem(liveGameId(raw), num(raw.gameData?.gameTime), activePlayer, ownStats, catalog, baseMoveSpeed, rulesetFor(raw.gameData) === "sr", runeBonus);
   if (hiddenBoots) activePlayer.items.push(hiddenBoots);
   // Estimated enemy stats + team counter-build signals (lib/enemy-stats.ts). Cheap once Data Dragon data is cached.
   const enemyProfile: EnemyProfile | null = enemyStatsData
@@ -2854,7 +3051,7 @@ export async function normalizeLiveData(raw: RawLiveData, options: NormalizeOpti
       }
     }
   }
-  const events = raw.events?.Events || [];
+  const events = listOf(raw.events?.Events).map((event) => event.Assisters === undefined || Array.isArray(event.Assisters) ? event : { ...event, Assisters: [] });
   const mode = raw.gameData?.gameMode || "UNKNOWN";
   const time = num(raw.gameData?.gameTime);
   const ruleset = rulesetFor(raw.gameData);

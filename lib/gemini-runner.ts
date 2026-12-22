@@ -3,6 +3,7 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { aiProblem } from "@/lib/ai-failure";
 import { conformToSchema, extractJson, parseCliEnvelope, type JsonSchema } from "@/lib/ai-json";
 import { CodexRunError, type CodexJsonOptions } from "@/lib/codex-runner";
 
@@ -144,10 +145,10 @@ function runGemini(command: GeminiCommand, args: string[], cwd: string, input: s
     child.stdout.on("data", capture("stdout"));
     child.stderr.on("data", capture("stderr"));
     child.stdin.on("error", () => { /* the CLI may exit before reading all of stdin */ });
-    child.on("error", (error) => { clearTimeout(timer); reject(new CodexRunError("Gemini CLI could not be started.", error.message)); });
+    child.on("error", (error) => { clearTimeout(timer); reject(new CodexRunError("Gemini CLI could not be started.", error.message, "setup")); });
     child.on("close", (code) => {
       clearTimeout(timer);
-      if (stopped === "sign-in") reject(new CodexRunError("Gemini CLI is not signed in.", GEMINI_SIGN_IN_HINT));
+      if (stopped === "sign-in") reject(new CodexRunError("Gemini CLI is not signed in.", GEMINI_SIGN_IN_HINT, "setup"));
       else if (stopped === "timeout") reject(new CodexRunError(`Gemini took longer than ${Math.round(timeoutMs / 1000)} seconds and was stopped.`));
       else if (stopped === "output") reject(new CodexRunError("Gemini returned too much output and was stopped."));
       else resolve({ stdout, stderr, code });
@@ -183,20 +184,17 @@ function failureFrom(result: { stdout: string; stderr: string; code: number | nu
   const envelope = parseCliEnvelope(result.stdout);
   const message = envelope?.error?.message || "";
   const tail = `${message}\n${result.stderr}`.trim();
-  if (/\bauth(entication|orization|enticate)?\b|\blogin\b|credential|sign.?in|consent|oauth|Auth method/i.test(tail)) {
-    return new CodexRunError("Gemini CLI is not signed in with Google.", `${GEMINI_SIGN_IN_HINT}${message ? ` (${message.slice(0, 300)})` : ""}`);
-  }
-  if (/quota|rate.?limit|429|RESOURCE_EXHAUSTED/i.test(tail)) {
-    return new CodexRunError("Gemini's usage limit was reached. Try again later or switch the AI provider.", tail.slice(-1200));
-  }
+  const problem = aiProblem(tail);
+  if (problem === "limit") return new CodexRunError("Gemini's usage limit was reached. Try again later or switch the AI provider.", tail.slice(-1200), "limit");
+  if (problem === "setup") return new CodexRunError("Gemini CLI is not signed in with Google.", `${GEMINI_SIGN_IN_HINT}${message ? ` (${message.slice(0, 300)})` : ""}`, "setup");
   return new CodexRunError("Gemini CLI could not finish the analysis.", tail.slice(-1600));
 }
 
 /** One headless `gemini -p` turn: schema in the prompt, JSON pulled from `response`, one retry when it does not fit. */
 export async function runGeminiJson(options: CodexJsonOptions): Promise<unknown> {
   const command = await geminiCommand();
-  if (!command) throw new CodexRunError("Gemini CLI was not found on this computer.", GEMINI_INSTALL_HINT);
-  if (!await geminiSignedIn()) throw new CodexRunError("Gemini CLI is not signed in with Google.", GEMINI_SIGN_IN_HINT);
+  if (!command) throw new CodexRunError("Gemini CLI was not found on this computer.", GEMINI_INSTALL_HINT, "setup");
+  if (!await geminiSignedIn()) throw new CodexRunError("Gemini CLI is not signed in with Google.", GEMINI_SIGN_IN_HINT, "setup");
   const schema = JSON.parse(await readFile(options.schemaPath, "utf8")) as JsonSchema;
   const webSearch = options.webSearch === true;
   const cwd = await prepareWorkspace(options.cacheRoot, webSearch);

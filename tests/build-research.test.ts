@@ -9,6 +9,7 @@ import {
   chooseResearchRole, conditionOf, createResearchScheduler, mainRoleFor, newSchedulerState, patchFreshness, researchPrompt, sourceDomain, validateResearch,
   type RawResearch, type ResearchRunner,
 } from "@/lib/build-research";
+import { CodexRunError } from "@/lib/codex-runner";
 import type { ItemCatalog, ItemInfo } from "@/lib/live-game";
 import { hasFreshMetaBuild, META_BUILDS, metaBuildFor, metaOriginLabel, registerResearchedBuilds, selectMetaBuild, type MetaBuild } from "@/lib/meta-builds";
 
@@ -219,13 +220,38 @@ test("role choice: champ-select position, then inferred, then main role; Swiftpl
   assert.equal(chooseResearchRole({ live: "UNKNOWN", assigned: null, inferred: "MIDDLE", swiftplay: true, main: "TOP" }), "TOP");
   const entry = (tags: string[]) => ({ id: "X", key: "1", name: "X", tags, info: { attack: 0, defense: 0, magic: 0, difficulty: 0 } });
   // The main role comes from a known (researched) build for the champion, else Data Dragon tags.
-  assert.equal(mainRoleFor("Caitlyn", null, [researched("16.21.1")]), "BOTTOM");
-  assert.equal(mainRoleFor("Caitlyn", entry(["Marksman"]), []), "BOTTOM");
-  assert.equal(mainRoleFor("Lee Sin", entry(["Fighter", "Assassin"]), []), "JUNGLE");
-  assert.equal(mainRoleFor("Jinx", entry(["Marksman"]), []), "BOTTOM");
-  assert.equal(mainRoleFor("Lux", entry(["Mage", "Support"]), []), "UTILITY");
-  assert.equal(mainRoleFor("Ahri", entry(["Mage", "Assassin"]), []), "MIDDLE");
-  assert.equal(mainRoleFor("Darius", entry(["Fighter", "Tank"]), []), "TOP");
+  assert.equal(mainRoleFor("Caitlyn", null, [researched("16.21.1")], null), "BOTTOM");
+  assert.equal(mainRoleFor("Caitlyn", entry(["Marksman"]), [], null), "BOTTOM");
+  assert.equal(mainRoleFor("Jinx", entry(["Marksman"]), [], null), "BOTTOM");
+  assert.equal(mainRoleFor("Lux", entry(["Mage", "Support"]), [], null), "UTILITY");
+  assert.equal(mainRoleFor("Ahri", entry(["Mage", "Assassin"]), [], null), "MIDDLE");
+  assert.equal(mainRoleFor("Darius", entry(["Fighter", "Tank"]), [], null), "TOP");
+  // Swiftplay: the role chosen for the champion in the lobby beats the usual one.
+  assert.equal(chooseResearchRole({ chosen: "UTILITY", assigned: "bottom", swiftplay: true, main: "BOTTOM" }), "UTILITY");
+});
+
+test("usual role: play rates decide, so an off-role build that was researched once does not become the champion's role", async () => {
+  const entry = (key: string, tags: string[]) => ({ id: "X", key, name: "X", tags, info: { attack: 0, defense: 0, magic: 0, difficulty: 0 } });
+  const rates = { fetchedAt: "", patch: "test", rates: { "1": { MIDDLE: 9, BOTTOM: 0.3 }, "2": { TOP: 4, MIDDLE: 6 }, "3": { JUNGLE: 8 } } };
+  const build = (role: MetaBuild["role"]) => ({ ...researched("16.21.1"), champion: "X", role });
+  assert.equal(mainRoleFor("X", entry("1", ["Assassin"]), [build("BOTTOM"), build("MIDDLE")], rates), "MIDDLE", "was the first file by name: bottom");
+  assert.equal(mainRoleFor("X", entry("1", ["Assassin"]), [build("BOTTOM")], rates), "MIDDLE");
+  assert.equal(mainRoleFor("X", entry("2", ["Fighter"]), [build("TOP")], rates), "TOP", "a role it is really played in, with a build");
+  assert.equal(mainRoleFor("X", entry("3", ["Fighter", "Assassin"]), [], rates), "JUNGLE", "a jungler by its games, not by a list of names");
+  // The copy that ships with the app knows them before the first download.
+  const { readFile } = await import("node:fs/promises");
+  const shipped = JSON.parse(await readFile("lib/role-rates-fallback.json", "utf8"));
+  assert.equal(mainRoleFor("Lee Sin", entry("64", ["Fighter", "Assassin"]), [], shipped), "JUNGLE");
+  assert.ok(Object.keys(shipped.rates).length > 160);
+});
+
+test("validation: a site naming the patch by year (26.21) is this patch, and a short champion name is this champion", () => {
+  const named = validateResearch(answer({ patch: "26.21" }), ctx);
+  assert.ok(named.ok);
+  assert.equal(named.build.stale, false);
+  assert.equal(named.build.patch, "16.21");
+  assert.equal(validateResearch(answer({ champion: "Nunu" }), { ...ctx, champion: "Nunu & Willump" }).ok, true);
+  assert.equal(validateResearch(answer({ champion: "Vi" }), { ...ctx, champion: "Viktor" }).ok, false);
 });
 
 test("research prompt names the champion, role, patch, real item names and the untrusted-web rule", () => {
@@ -299,6 +325,48 @@ test("scheduler: failures back off 30 minutes (manual bypasses), and automatic r
   assert.equal(scheduler.request({ ...jinx, version: "16.22.1" }).status, "started");
   await scheduler.idle();
   assert.equal(scheduler.jobs().find((job) => job.champion === "Jinx")?.state, "done");
+});
+
+test("scheduler: the locked champion does not wait for the research of one that was only hovered", async () => {
+  const gates = new Map<string, ReturnType<typeof deferred>>();
+  const run: ResearchRunner = (champion) => { const gate = deferred(); gates.set(champion, gate); return gate.promise; };
+  const scheduler = createResearchScheduler(newSchedulerState(), { run, researched: () => [], curated: [] });
+  const ask = (champion: string, urgent = false) => scheduler.request({ champion, role: "BOTTOM", version: "16.21.1", trigger: "champ-select", urgent }).status;
+  assert.equal(ask("Caitlyn"), "started");
+  assert.equal(ask("Ashe"), "busy");
+  assert.equal(ask("Jinx", true), "started");
+  assert.equal(ask("Jinx", true), "running");
+  assert.equal(ask("Sivir", true), "busy", "never more than two");
+  await Promise.resolve();
+  for (const gate of gates.values()) gate.resolve({ ok: true });
+  await scheduler.idle();
+  assert.equal(scheduler.running(), null);
+});
+
+test("scheduler: a provider that cannot answer costs no try; while it is paused only a manual refresh runs", async () => {
+  let paused: string | null = null;
+  const run: ResearchRunner = async () => { throw new CodexRunError("Claude's usage limit was reached.", "", "limit"); };
+  const state = newSchedulerState();
+  const scheduler = createResearchScheduler(state, { run, researched: () => [], curated: [], paused: () => paused });
+  const jinx = { champion: "Jinx", role: "BOTTOM" as const, version: "16.21.1", trigger: "live" as const };
+  for (let round = 0; round < 4; round++) { assert.equal(scheduler.request(jinx).status, "started"); await scheduler.idle(); }
+  assert.equal(scheduler.jobs()[0].state, "failed");
+  assert.equal(state.failures.size, 0);
+  paused = "Claude's usage limit was reached.";
+  assert.deepEqual([scheduler.request(jinx).status, scheduler.request(jinx).message], ["backoff", paused]);
+  assert.equal(scheduler.request({ ...jinx, trigger: "manual", force: true }).status, "started");
+  await scheduler.idle();
+});
+
+test("scheduler: a build from the previous patch's numbers is looked up again after a few days", () => {
+  let clock = Date.parse("2026-10-13T00:00:00.000Z");
+  const lagging = validateResearch(answer({ patch: "16.20" }), ctx);
+  assert.ok(lagging.ok);
+  const scheduler = createResearchScheduler(newSchedulerState(), { run: async () => ({ ok: true }), now: () => clock, researched: () => [lagging.build], curated: [] });
+  const caitlyn = { champion: "Caitlyn", role: "BOTTOM" as const, version: "16.21.1", trigger: "live" as const };
+  assert.equal(scheduler.request(caitlyn).status, "fresh");
+  clock += 5 * 86_400_000;
+  assert.equal(scheduler.request(caitlyn).status, "started");
 });
 
 test("scheduler: a runner that throws is recorded as a failure and frees the slot", async () => {

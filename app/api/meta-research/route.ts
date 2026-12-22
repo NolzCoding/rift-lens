@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { reloadResearch, requestManualResearch, researchOverview } from "@/lib/build-research";
+import { refuseForeign } from "@/lib/local-request";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -9,6 +10,8 @@ const headers = { "Cache-Control": "no-store" };
 
 /** Stored researched builds + research job statuses (the /profile page polls this while a research runs). ?reload=1 re-reads disk. */
 export async function GET(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   try {
     if (new URL(request.url).searchParams.get("reload") === "1") await reloadResearch();
     return NextResponse.json(await researchOverview(), { headers });
@@ -22,6 +25,8 @@ export async function GET(request: Request) {
  * (status "started", or "running"/"busy" when one is already going). Role defaults to the champion's main role.
  */
 export async function POST(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   let body: { champion?: unknown; role?: unknown };
   try { body = await request.json() as { champion?: unknown; role?: unknown }; } catch { return NextResponse.json({ error: "Invalid JSON." }, { status: 400, headers }); }
   const champion = typeof body?.champion === "string" ? body.champion.trim().slice(0, 40) : "";

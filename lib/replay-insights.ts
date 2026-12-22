@@ -1,5 +1,6 @@
 // The review page's plain-language read of a replay, for any champion: what decided the game, a headline, and three
 // next-game priorities, all computed from the analysis (reader stats + Rift Lens's review data). Pure and client-safe.
+import { aboutCs, csRange, csText } from "@/lib/live-coach";
 import type { BuildReview, Enemy, Player, ReplayAnalysis } from "@/lib/types";
 
 export type FactTone = "good" | "bad" | "neutral";
@@ -39,6 +40,11 @@ export function impactBadge(player: Player): { label: string; tone: "good" | "wa
 }
 
 const isSupport = (player: Player) => player.position === "UTILITY";
+const isJungler = (player: Player) => player.position === "JUNGLE";
+/** CS@10 comes from Riot's live feed, which counts in steps of 10: a smaller difference is not judged. */
+const CS_STEP = 10;
+/** An average of such readings, moved to the middle of the step and rounded for display. */
+const aboutReading = (value: number) => `about ${aboutCs(value + csRange(0).mid)}`;
 
 export function reviewInsights(analysis: ReplayAnalysis): ReviewInsights {
   const review = analysis.review;
@@ -101,7 +107,9 @@ export function reviewInsights(analysis: ReplayAnalysis): ReviewInsights {
   }
 
   // Damage share and kill participation.
-  const damageTone: FactTone = isSupport(you) ? "neutral" : you.damageShare >= 0.28 ? "good" : you.damageShare < 0.18 ? "bad" : "neutral";
+  // A tank's job is not damage: a low share is not a mistake.
+  const lowDamageRole = isSupport(you) || build?.scaling === "tank";
+  const damageTone: FactTone = lowDamageRole && you.damageShare < 0.28 ? "neutral" : isSupport(you) ? "neutral" : you.damageShare >= 0.28 ? "good" : you.damageShare < 0.18 ? "bad" : "neutral";
   facts.push({
     id: "damage", label: "Team damage", value: pct(you.damageShare), detail: `${Math.round(you.damage).toLocaleString("en-US")} damage to champions`,
     tone: damageTone, weight: damageTone === "neutral" ? 0.5 : Math.abs(you.damageShare - 0.22) * 15,
@@ -138,12 +146,12 @@ export function reviewInsights(analysis: ReplayAnalysis): ReviewInsights {
   }
   if (recorded?.csAt10 != null) {
     const average = recorded.csAt10Average;
-    const tone: FactTone = average == null ? "neutral" : recorded.csAt10 >= average + 5 ? "good" : recorded.csAt10 <= average - 5 ? "bad" : "neutral";
+    const tone: FactTone = average == null ? "neutral" : recorded.csAt10 >= average + CS_STEP ? "good" : recorded.csAt10 <= average - CS_STEP ? "bad" : "neutral";
     facts.push({
-      id: "cs10", label: "CS at 10:00", value: String(recorded.csAt10),
-      detail: average != null ? `your ${you.champion} average: ${average} (${plural(recorded.csAt10Games, "game")})` : "first recorded game on this champion",
+      id: "cs10", label: "CS at 10:00", value: csText(recorded.csAt10),
+      detail: average != null ? `your ${you.champion} average: ${aboutReading(average)} (${plural(recorded.csAt10Games, "game")})` : "first recorded game on this champion",
       tone, weight: average == null ? 0 : Math.abs(recorded.csAt10 - average) / 8,
-      sentence: `you had ${recorded.csAt10} CS at 10:00`,
+      sentence: `you had ${csText(recorded.csAt10)} CS at 10:00`,
     });
   }
 
@@ -188,8 +196,8 @@ export function reviewInsights(analysis: ReplayAnalysis): ReviewInsights {
     const example = outnumbered[0];
     priorities.push({
       id: "outnumbered", icon: "shield", weight: 7 + outnumbered.length,
-      title: "Don't get caught alone",
-      description: `${outnumbered.length} of your ${recorded!.deaths.length} deaths were 3-against-1 or worse (${clock(example.time)}: ${example.killerChampion} + ${example.assisters.join(" + ")}). When enemies are missing from the map, stay near your team or back off.`,
+      title: "Don't fight several enemies at once",
+      description: `${outnumbered.length} of your ${recorded!.deaths.length} deaths had three or more enemies on you (${clock(example.time)}: ${example.killerChampion} + ${example.assisters.join(" + ")}). When several enemies can reach you, move back to your team first.`,
     });
   } else if (deathTone === "bad") {
     priorities.push({
@@ -206,16 +214,16 @@ export function reviewInsights(analysis: ReplayAnalysis): ReviewInsights {
   if (goldFact?.tone === "bad" && mainOpponent) {
     priorities.push({
       id: "lane", icon: "coins", weight: Math.abs(goldDiff) / 500,
-      title: "Win the lane economy",
-      description: `${side.length > 1 ? "Your duo" : "You"} finished ${gold(goldDiff)}${levelDiff < 0 ? ` and ${plural(-levelDiff, "level")}` : ""} behind ${laneLabel}. ${swiftplay ? "In Swiftplay gold and levels matter more than CS: stay in lane for waves and only trade when you'll win it." : `Your farm: ${(you.cs / minutes).toFixed(1)}/min vs ${(mainOpponent.cs / minutes).toFixed(1)}.`}`,
+      title: isJungler(you) ? "Out-farm their jungler" : "Win the lane economy",
+      description: `${side.length > 1 ? "Your duo" : "You"} finished ${gold(goldDiff)}${levelDiff < 0 ? ` and ${plural(-levelDiff, "level")}` : ""} behind ${laneLabel}. ${swiftplay ? `In Swiftplay gold and levels matter more than CS: ${isJungler(you) ? "keep clearing camps between ganks, and only gank fights you can win." : "stay in lane for waves and only trade when you'll win it."}` : `Your farm: ${(you.cs / minutes).toFixed(1)}/min vs ${(mainOpponent.cs / minutes).toFixed(1)}.`}`,
     });
   }
   const cs10 = facts.find((fact) => fact.id === "cs10");
-  if (cs10?.tone === "bad" && recorded) {
-    priorities.push({ id: "cs10", icon: "crosshair", weight: 4, title: "Farm the first 10 minutes", description: `${recorded.csAt10} CS at 10:00, below your ${you.champion} average of ${recorded.csAt10Average}. Focus on last-hitting every minion you can reach before 10:00.` });
+  if (cs10?.tone === "bad" && recorded?.csAt10 != null) {
+    priorities.push({ id: "cs10", icon: "crosshair", weight: 4, title: "Farm the first 10 minutes", description: `${csText(recorded.csAt10)} CS at 10:00, below your ${you.champion} average of ${aboutReading(recorded.csAt10Average!)}. ${isJungler(you) ? "Clear each camp as it respawns before 10:00, and gank on the way between them." : "Focus on last-hitting every minion you can reach before 10:00."}` });
   }
   if (visionTone === "bad") {
-    priorities.push({ id: "vision", icon: "eye", weight: 3, title: "Ward on every trip to lane", description: `${plural(you.wardsPlaced, "ward")} placed in ${Math.round(minutes)} minutes. Drop your trinket ward in a river bush each time you walk to lane: it shows ganks before they reach you.` });
+    priorities.push({ id: "vision", icon: "eye", weight: 3, title: isJungler(you) ? "Ward the river as you clear" : "Ward on every trip to lane", description: `${plural(you.wardsPlaced, "ward")} placed in ${Math.round(minutes)} minutes. ${isJungler(you) ? "Drop your trinket ward in a river bush whenever you cross it: it shows where their jungler is going." : "Drop your trinket ward in a river bush each time you walk to lane: it shows ganks before they reach you."}` });
   }
   if (kpTone === "bad") {
     priorities.push({ id: "kp", icon: "swords", weight: 2.5, title: "Join your team's fights", description: `You were in ${pct(you.killParticipation)} of your team's kills. When your team groups for a dragon or tower, go with them.` });
@@ -225,7 +233,7 @@ export function reviewInsights(analysis: ReplayAnalysis): ReviewInsights {
   }
   // Fewer than three problems: keep the good habits visible.
   const strengths: Array<Priority & { weight: number }> = [];
-  if (goldFact?.tone === "good") strengths.push({ id: "keep-lane", icon: "swords", weight: 1.5, title: "Turn lane leads into towers", description: `You were ${gold(goldDiff)} ahead of ${laneLabel}. Next game, use the lead to push and hit towers: you did ${Math.round(you.buildingDamage).toLocaleString("en-US")} structure damage.` });
+  if (goldFact?.tone === "good") strengths.push({ id: "keep-lane", icon: "swords", weight: 1.5, title: "Turn your lead into towers", description: `You were ${gold(goldDiff)} ahead of ${laneLabel}. Next game, use the lead to push and hit towers: you did ${Math.round(you.buildingDamage).toLocaleString("en-US")} structure damage.` });
   if (damageTone === "good") strengths.push({ id: "keep-damage", icon: "crosshair", weight: 1.2, title: "Keep carrying fights", description: `${pct(you.damageShare)} of your team's damage on ${you.champion}: same fight habits next game.` });
   if (deathTone === "good") strengths.push({ id: "keep-alive", icon: "shield", weight: 1, title: "Keep the low-death habit", description: `Only ${plural(you.deaths, "death")}: staying alive kept your gold and levels flowing.` });
   for (const strength of strengths) if (priorities.length < 3) priorities.push(strength);

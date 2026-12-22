@@ -1,3 +1,5 @@
+import { championTraits } from "@/lib/champion-traits";
+import { csRange } from "@/lib/live-coach";
 import {
   championKey,
   deriveFirstBack,
@@ -38,10 +40,9 @@ const STALE_OPEN_MS = 30 * 60_000;
 const ISSUE_WINDOW = 20;
 const isSwiftplay = (game: Pick<GameRecord, "mode" | "modeLabel">) => /swift/i.test(`${game.mode} ${game.modeLabel}`);
 const CS_BASELINE: Record<string, number> = { TOP: 70, MIDDLE: 72, BOTTOM: 75, JUNGLE: 55 };
-const ASSASSINS = new Set([
-  "akali", "diana", "ekko", "evelynn", "fizz", "kassadin", "katarina", "khazix", "leblanc", "naafiri", "nocturne",
-  "pyke", "qiyana", "rengar", "shaco", "talon", "zed", "kayn", "nidalee", "elise", "yone",
-]);
+const isAssassin = (champion: string) => championTraits(champion).roles.includes("assassin");
+/** The live feed counts CS in steps of 10 (60 = 60-69), so averages of its readings use the middle of each step. */
+const csMiddle = (reading: number) => csRange(reading).mid;
 
 const globalStore = globalThis as typeof globalThis & { __riftLensProfileV2?: Cache };
 const cache: Cache = globalStore.__riftLensProfileV2 ??= { profile: null, rebuilding: null, rerun: false, briefs: new Map() };
@@ -111,8 +112,8 @@ export type LearnedChampionProfile = ChampionProfile & {
 export type ProfileSources = { recorded: number; history: number; linked: number; historyStored: number };
 /** PlayerProfile as stored in profile.json; `sources` is optional so older profile files still read. */
 export type StoredProfile = PlayerProfile & { sources?: ProfileSources };
-/** recentGames entry as stored; remake/partial are optional so older profile files still read. */
-export type RecentGame = PlayerProfile["recentGames"][number] & { remake?: boolean; partial?: boolean };
+/** recentGames entry as stored; the extras are optional so older profile files still read. `csExact` = final.cs is the client's exact count, not a live reading in steps of 10. */
+export type RecentGame = PlayerProfile["recentGames"][number] & { remake?: boolean; partial?: boolean; csExact?: boolean };
 
 /** Build learning looks at the last N complete games; each older game weighs DECAY times the next newer one. */
 const LEARN_WINDOW = 10;
@@ -283,6 +284,26 @@ function linkHistory(records: Interpreted[], history: HistoryGame[]) {
   return { linked, unlinked };
 }
 
+/**
+ * A recorded game with the client's own end-of-game numbers from its match-history copy: exact CS, the final K/D/A and
+ * length when the live feed stopped early, and the result when the recorder never learned it. Read time only.
+ */
+function withHistory(record: Interpreted, copy: HistoryGame | undefined): Interpreted {
+  if (!copy) return record;
+  return {
+    ...record,
+    result: record.result === "unknown" ? (copy.win ? "win" : "loss") : record.result,
+    durationSeconds: Math.max(record.durationSeconds, copy.durationSeconds),
+    final: { ...record.final, kills: copy.kills, deaths: copy.deaths, assists: copy.assists, cs: copy.cs },
+  };
+}
+
+/** The games of the ruleset (Swiftplay or normal) this champion is played most in: timings of the two do not mix. */
+function mainRuleset(games: Interpreted[]) {
+  const swift = games.filter(isSwiftplay);
+  return swift.length * 2 >= games.length ? swift : games.filter((game) => !isSwiftplay(game));
+}
+
 /** Complete games on the champion for the "new on this champion" rule (older profile files: buildGames, then games). */
 export function newChampionGames(profile: LearnedChampionProfile) {
   return profile.completeGames ?? profile.buildGames ?? profile.games;
@@ -336,9 +357,10 @@ function championProfiles(games: Interpreted[], history: HistoryGame[] = [], lin
       if (game.boots) boots.set(game.boots, (boots.get(game.boots) || 0) + 1);
       for (const item of game.finished) finished.set(item, (finished.get(item) || 0) + 1);
     }
-    const finals = [...list.map((game) => game.final), ...imported.map((game) => ({ kills: game.kills, deaths: game.deaths, assists: game.assists, cs: game.cs }))];
-    const csAt10 = average(complete.flatMap((game) => game.csAt10 === null ? [] : [game.csAt10]));
-    const firstItem = average(complete.flatMap((game) => game.firstCompletedItem ? [game.firstCompletedItem.time] : []));
+    const finals = [...list.map((game) => linked.has(game.id) ? game.final : { ...game.final, cs: csMiddle(game.final.cs) }), ...imported.map((game) => ({ kills: game.kills, deaths: game.deaths, assists: game.assists, cs: game.cs }))];
+    const paced = mainRuleset(complete);
+    const csAt10 = average(paced.flatMap((game) => game.csAt10 === null ? [] : [csMiddle(game.csAt10)]));
+    const firstItem = average(paced.flatMap((game) => game.firstCompletedItem ? [game.firstCompletedItem.time] : []));
     const profile: LearnedChampionProfile = {
       champion,
       games: list.length + imported.length,
@@ -425,7 +447,7 @@ function detectIssues(allGames: Interpreted[]): RecurringIssue[] {
       issues.push({
         id: "early-deaths",
         label: "Frequent deaths before 10:00",
-        detail: "Early deaths hand over lane priority and first-item timing; respect the enemy jungler and level spikes.",
+        detail: "Early deaths give the enemy gold and delay your first item; back off when you can't see their jungler.",
         severity: perGame >= 2.5 ? "high" : "medium",
         evidence: `${round(perGame)} deaths before 10:00 per game over the last ${tenMinuteGames.length} games (${early.reduce((a, b) => a + b, 0)} total).`,
       });
@@ -436,7 +458,7 @@ function detectIssues(allGames: Interpreted[]): RecurringIssue[] {
   for (const game of games) {
     // Swiftplay's nearby-minion gold and level-3 start make normal-SR CS@10 baselines meaningless.
     if (game.partial || game.csAt10 === null || !(game.position in CS_BASELINE) || isSwiftplay(game)) continue;
-    byRole.set(game.position, [...(byRole.get(game.position) || []), game.csAt10]);
+    byRole.set(game.position, [...(byRole.get(game.position) || []), csMiddle(game.csAt10)]);
   }
   for (const [role, values] of byRole) {
     const baseline = CS_BASELINE[role];
@@ -447,7 +469,7 @@ function detectIssues(allGames: Interpreted[]): RecurringIssue[] {
         label: `Low CS@10 in ${role.toLowerCase()}`,
         detail: `A solid ${role.toLowerCase()} baseline is about ${baseline} CS at 10:00; missed waves are free gold left behind.`,
         severity: avg < baseline - 20 ? "high" : "medium",
-        evidence: `Average CS@10 ${Math.round(avg)} over ${values.length} ${role.toLowerCase()} games (baseline ${baseline}); best ${Math.max(...values)}.`,
+        evidence: `Average CS@10 about ${Math.round(avg)} over ${values.length} ${role.toLowerCase()} games (baseline ${baseline}); best about ${Math.round(Math.max(...values))}.`,
       });
     }
   }
@@ -463,7 +485,7 @@ function detectIssues(allGames: Interpreted[]): RecurringIssue[] {
   }
 
   const known = deaths.filter((death) => byEnemyChampion(death.game, death.killerChampion));
-  const toAssassins = known.filter((death) => ASSASSINS.has(championKey(death.killerChampion)));
+  const toAssassins = known.filter((death) => isAssassin(death.killerChampion));
   if (known.length >= 10 && toAssassins.length / known.length >= 0.35) {
     issues.push({
       id: "assassin-deaths",
@@ -474,19 +496,21 @@ function detectIssues(allGames: Interpreted[]): RecurringIssue[] {
     });
   }
 
-  // Swiftplay starts with 1400g and faster income, so its first item is judged against ~11:00 instead of 15:00.
+  // Swiftplay starts with 1400g and faster income, so its first item is judged against ~11:00 instead of 15:00, and the
+  // two are never averaged together. The slower one (against its own bar) is reported.
   const itemGames = games.filter((game) => !game.partial && game.position !== "UTILITY" && game.firstCompletedItem);
-  const itemTimes = itemGames.map((game) => game.firstCompletedItem!.time);
-  const itemSlack = itemGames.map((game) => game.firstCompletedItem!.time - (isSwiftplay(game) ? 660 : 900));
-  const avgItem = average(itemTimes);
-  const avgSlack = average(itemSlack);
-  if (itemTimes.length >= 3 && avgItem !== null && avgSlack !== null && avgSlack > 0) {
+  const slowest = [true, false].flatMap((swift) => {
+    const times = itemGames.filter((game) => isSwiftplay(game) === swift).map((game) => game.firstCompletedItem!.time);
+    const avg = average(times);
+    return times.length >= 3 && avg !== null && avg > (swift ? 660 : 900) ? [{ swift, times, avg, slack: avg - (swift ? 660 : 900) }] : [];
+  }).sort((a, b) => b.slack - a.slack)[0];
+  if (slowest) {
     issues.push({
       id: "slow-first-item",
       label: "Slow first completed item",
-      detail: "Aim for your first legendary around 12-14 minutes on normal SR (about 9-11 in Swiftplay): fewer early deaths, cleaner waves, and timely recalls.",
-      severity: avgSlack > 120 ? "high" : "medium",
-      evidence: `First completed item at ${clock(avgItem)} on average over ${itemTimes.length} games; fastest ${clock(Math.min(...itemTimes))}.`,
+      detail: "Aim for your first legendary around 12-14 minutes on normal SR (about 9-11 in Swiftplay): fewer early deaths, steady farm, and timely recalls.",
+      severity: slowest.slack > 120 ? "high" : "medium",
+      evidence: `First completed item at ${clock(slowest.avg)} on average over ${slowest.times.length} ${slowest.swift ? "Swiftplay" : "normal"} games; fastest ${clock(Math.min(...slowest.times))}.`,
     });
   }
 
@@ -524,19 +548,20 @@ function withoutFragments(records: GameRecord[]) {
 }
 
 export function computeProfile(records: GameRecord[], settings: ProfileSettings, now = Date.now(), history: HistoryGame[] = []): StoredProfile {
-  const kept = withoutFragments(records).map(interpret);
+  const interpreted = withoutFragments(records).map(interpret);
+  // Linked against every kept record (open ones too) so a just-finished game is never counted from both sources.
+  const { linked, unlinked } = linkHistory(interpreted, history);
+  const kept = interpreted.map((record) => withHistory(record, linked.get(record.id)));
   const ended = kept.filter((record) => isEnded(record, now));
   // Remakes never count; other games under 5 minutes are listed but too short for stats.
   const counted = ended.filter((record) => !record.remake && record.durationSeconds >= MIN_GAME_SECONDS);
   const rift = counted.filter((record) => !isOffRiftMode(record));
-  // Linked against every kept record (open ones too) so a just-finished game is never counted from both sources.
-  const { linked, unlinked } = linkHistory(kept, history);
   const historyRift = unlinked.filter((game) => game.durationSeconds >= MIN_GAME_SECONDS && (!game.mapId || game.mapId === 11) && !isOffRiftMode({ mode: game.mode, modeLabel: "" }));
   const recordedCount = ended.filter((record) => !record.remake).length;
   const recentGames: RecentGame[] = [...ended].reverse().slice(0, 25).map((record) => ({
     id: record.id, startedAt: record.startedAt, champion: record.champion, laneOpponent: record.laneOpponent, result: record.result,
     final: record.final, durationSeconds: record.durationSeconds, focusResult: record.remake ? null : record.focusResult,
-    ...(record.remake ? { remake: true } : {}), ...(record.partial ? { partial: true } : {}),
+    ...(record.remake ? { remake: true } : {}), ...(record.partial ? { partial: true } : {}), ...(linked.has(record.id) ? { csExact: true } : {}),
   }));
   return {
     version: 1,
@@ -705,7 +730,7 @@ export function buildBrief(
         : `${historyLabel}Usual ${champion} build: core ${usualBuild.slice(0, learnedPath!.core ?? usualBuild.length).join(" > ")} (${usualBuildGames} of last ${learnedPath!.of} games, ${plural(champ!.wins, "win")} overall on ${champion})${learnedPath!.later?.length ? `, then usually ${laterText(learnedPath!.later)}` : ""}.`;
   const lines = [
     champ
-      ? `On ${champion}: ${champ.games} ${fromHistory ? `game${champ.games === 1 ? "" : "s"} (${fromHistory} from match history)` : `recorded game${champ.games === 1 ? "" : "s"}`}${decided ? `, ${winLoss(champ.wins, decided)} (${Math.round((winRateOnChampion || 0) * 100)}% WR)` : ""}, avg KDA ${champ.avg.kills}/${champ.avg.deaths}/${champ.avg.assists}${champ.avgCsAt10 !== null ? `, CS@10 ${champ.avgCsAt10}` : ""}.`
+      ? `On ${champion}: ${champ.games} ${fromHistory ? `game${champ.games === 1 ? "" : "s"} (${fromHistory} from match history)` : `recorded game${champ.games === 1 ? "" : "s"}`}${decided ? `, ${winLoss(champ.wins, decided)} (${Math.round((winRateOnChampion || 0) * 100)}% WR)` : ""}, avg KDA ${champ.avg.kills}/${champ.avg.deaths}/${champ.avg.assists}${champ.avgCsAt10 !== null ? `, CS@10 about ${champ.avgCsAt10}` : ""}.`
       : `No recorded games on ${champion} yet (${profile.gamesRecorded} games recorded overall).`,
     pinnedBuild
       ? `Active build source: the player's pinned ${champion} build: ${pinnedBuild.join(" > ")}. Follow it; label any change a deviation.`

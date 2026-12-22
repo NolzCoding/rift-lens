@@ -221,11 +221,13 @@ export function ChampSelectPanel() {
             <span><Swords size={14} /> {view.queue?.label || "Champ select"}{view.myRole && <> · you: <b>{ROLE_LABEL[view.myRole]}</b></>}</span>
             {view.myTurn && <em className="cs-turn">Your pick</em>}
           </header>
+          {view.researchIssue && <p className="cs-partial">AI lookups are paused: {view.researchIssue} They go on by themselves; you can also switch the AI provider (gear, top right).</p>}
+          {/* Wide screens: who to pick (then what to set up) on the left, the hovered champion's setup on the right. */}
+          <div className="cs-columns">
+          <div>
           {!view.myLocked && <Suggestions view={view} />}
-          {view.routes && <RoutePicker champion={view.routes.champion} options={view.routes.options} chosen={view.routes.chosen} version={view.version} onChanged={poll} />}
-          {view.jungle && <JunglePlanCard champion={view.jungle.champion} mode={view.jungle.mode} team={view.jungle.team} plan={view.jungle.plan} research={view.jungle.research} version={view.version} />}
-          <Loadout view={view} />
-          {view.note && <p className="cs-note">{view.note}</p>}
+          {!view.myLocked && view.note && <p className="cs-note">{view.note}</p>}
+          {view.myLocked && <Loadout view={view} />}
           {view.enemies.length > 0 && (
             <div className="cs-enemies">
               <small>Enemy picks (roles are a guess: Riot hides them until the game loads)</small>
@@ -248,6 +250,15 @@ export function ChampSelectPanel() {
           {view.bans.length > 0 && (
             <div className="cs-bans"><Ban size={12} /> {view.bans.map((name) => <ChampionImage key={name} view={view} name={name} size={20} />)}</div>
           )}
+          </div>
+          {(view.routes || view.jungle || (view.loadout && !view.myLocked)) && (
+            <div>
+              {view.routes && <RoutePicker champion={view.routes.champion} options={view.routes.options} chosen={view.routes.chosen} version={view.version} onChanged={poll} />}
+              {!view.myLocked && <Loadout view={view} />}
+              {view.jungle && <JunglePlanCard champion={view.jungle.champion} mode={view.jungle.mode} team={view.jungle.team} plan={view.jungle.plan} research={view.jungle.research} version={view.version} />}
+            </div>
+          )}
+          </div>
           {!showPool && <button type="button" className="cs-edit" onClick={() => setEditing(true)}>Edit your champions</button>}
         </>
       )}

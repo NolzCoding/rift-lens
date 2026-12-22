@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { refuseForeign } from "@/lib/local-request";
 import { replayApi } from "@/lib/replay-api";
 
 export const runtime = "nodejs";
@@ -12,7 +13,9 @@ type ReplayPlayback = {
   [key: string]: unknown;
 };
 
-export async function GET() {
+export async function GET(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   try {
     const playback = await replayApi<ReplayPlayback>("/replay/playback");
     return NextResponse.json({ connected: true, playback });
@@ -22,6 +25,8 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   const input = await request.json().catch(() => null) as { timestamp?: unknown; leadIn?: unknown } | null;
   const timestamp = Number(input?.timestamp);
   const leadIn = Number(input?.leadIn ?? 3);

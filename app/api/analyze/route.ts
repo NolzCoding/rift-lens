@@ -6,10 +6,11 @@ import { promisify } from "node:util";
 import { NextResponse } from "next/server";
 
 import { lcuJson } from "@/lib/lcu";
+import { refuseForeign } from "@/lib/local-request";
 import { getProfile } from "@/lib/player-profile";
 import { enrichAnalysis, findUploader } from "@/lib/replay-enrich";
 import { saveDevAnalysis } from "@/lib/dev-analysis";
-import { findReplayTool, REPLAY_TOOL_MISSING } from "@/lib/replay-tool";
+import { findReplayTool, looksLikeReplay, readerErrorMessage, REPLAY_TOOL_MISSING } from "@/lib/replay-tool";
 
 const execFileAsync = promisify(execFile);
 
@@ -17,7 +18,10 @@ export const runtime = "nodejs";
 export const maxDuration = 300;
 
 export async function POST(request: Request) {
-  const form = await request.formData();
+  const refused = refuseForeign(request);
+  if (refused) return refused;
+  let form: FormData;
+  try { form = await request.formData(); } catch { return NextResponse.json({ error: "The upload did not arrive in full. Choose the replay again." }, { status: 400 }); }
   const replay = form.get("replay");
   const deep = form.get("deep") !== "false";
 
@@ -27,6 +31,9 @@ export async function POST(request: Request) {
   if (replay.size > 80 * 1024 * 1024) {
     return NextResponse.json({ error: "Replay is larger than the 80 MB local limit." }, { status: 400 });
   }
+
+  const rofl = Buffer.from(await replay.arrayBuffer());
+  if (!looksLikeReplay(rofl)) return NextResponse.json({ error: "This file is not a League replay (or the download is damaged). Download it again in the League client." }, { status: 400 });
 
   const tool = await findReplayTool();
   if (!tool) return NextResponse.json({ error: REPLAY_TOOL_MISSING }, { status: 500 });
@@ -38,7 +45,6 @@ export async function POST(request: Request) {
   const jsonPath = path.join(uploadRoot, `${id}.json`);
 
   await mkdir(uploadRoot, { recursive: true });
-  const rofl = Buffer.from(await replay.arrayBuffer());
   await writeFile(replayPath, rofl);
 
   try {
@@ -65,8 +71,7 @@ export async function POST(request: Request) {
     await saveDevAnalysis(replay.name, analysis);
     return NextResponse.json(analysis);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Replay analysis failed.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json({ error: readerErrorMessage(error) }, { status: 500 });
   } finally {
     await Promise.allSettled([unlink(replayPath), unlink(jsonPath)]);
   }

@@ -307,11 +307,23 @@ footer strong { color: #8d98aa; letter-spacing: .1em; font-size: 11px; }
 .live-page-shell { width: min(1500px, calc(100% - 28px)); margin: 0 auto; padding: 18px 0 48px; }
 .live-dashboard { display: grid; gap: 14px; }
 .live-empty { position: relative; min-height: calc(100vh - 125px); display: flex; align-items: center; justify-content: center; flex-direction: column; text-align: center; }
-.live-empty-settings { position: absolute; top: 0; right: 0; text-align: left; }
+.live-empty-settings { position: absolute; top: 0; right: 0; text-align: left; z-index: 2; }
+.live-waiting { display: flex; flex-direction: column; align-items: center; }
+.live-last-game { width: min(1000px, 100%); margin: 52px 0 22px; text-align: left; }
+.live-last-game .over-view { min-height: 0; }
+/* In champ select only the pick helper shows: no "Start or enter a League match", no last game, no footnotes. */
+.live-empty:has(.champ-select.is-active) { justify-content: flex-start; }
+.live-empty:has(.champ-select.is-active) > :is(.live-waiting, .live-last-game, .live-empty-notes) { display: none; }
 /* Champ select pick helper (components/live/champ-select-panel.tsx) */
 .champ-select { width: min(640px, 100%); margin-top: 26px; display: grid; gap: 12px; text-align: left; }
 /* In champ select the pick comes first, above the waiting message (below the settings gear in the corner). */
 .champ-select.is-active { order: -1; margin: 44px 0 22px; border: 1px solid rgba(103,232,249,.25); border-radius: 16px; padding: 16px; background: rgba(10,16,28,.8); }
+.cs-columns, .cs-columns > div { display: grid; gap: 12px; align-content: start; min-width: 0; }
+.cs-columns .route-picker, .cs-columns .jungle-plan { margin-top: 0; }
+@media (min-width: 1000px) {
+  .champ-select.is-active:has(.cs-columns > div + div) { width: min(1180px, 100%); }
+  .cs-columns:has(> div + div) { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); }
+}
 .cs-icon { border-radius: 8px; display: block; flex: none; object-fit: cover; }
 .cs-icon-empty { background: rgba(255,255,255,.06); }
 .cs-head { display: flex; justify-content: space-between; align-items: center; color: #9aa6ba; font-size: 12px; }
@@ -357,6 +369,13 @@ footer strong { color: #8d98aa; letter-spacing: .1em; font-size: 11px; }
 .jp-step small { color: #9aa6ba; font-size: 11px; }
 .jp-step.is-now { background: rgba(74,222,128,.12); outline: 1px solid rgba(74,222,128,.4); }
 .jp-step.is-now > span { color: #86efac; }
+/* In game: the current step large, the next one under it. */
+.jungle-plan.is-live { margin-top: 0; padding: 8px; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.jungle-plan.is-live .jp-caveat { grid-column: 1 / -1; padding: 0 8px; }
+.jungle-plan.is-live .is-now > div, .jungle-plan.is-live .is-now small, .jungle-plan.is-live .is-now .jp-camps { font-size: 16px; color: #e8f5ec; }
+.jp-toggle { display: inline-flex; align-items: center; gap: 5px; background: none; border: 0; color: #86efac; font-size: 12px; padding: 8px; }
+.jp-toggle .is-open { transform: rotate(180deg); }
+@media (max-width: 600px) { .jungle-plan.is-live, .jp-step { grid-template-columns: 1fr; } }
 .jp-camps { margin: 0; font-size: 13px; }
 .jp-camps b { color: white; font-weight: 600; }
 .jp-camps i { color: #86efac; font-style: normal; font-size: 11px; }
@@ -418,7 +437,7 @@ footer strong { color: #8d98aa; letter-spacing: .1em; font-size: 11px; }
 .cs-pool-add button { font-size: 12px; padding: 7px 12px; border-radius: 8px; }
 .cs-pool-add button:disabled { opacity: .45; }
 .live-empty h1 { color: white; font-size: clamp(25px, 4vw, 45px); letter-spacing: -.045em; margin: 17px 0 8px; }
-.live-empty > p { color: #7d899d; max-width: 590px; font-size: 13px; line-height: 1.65; margin: 0 0 22px; }
+.live-waiting > p { color: #7d899d; max-width: 590px; font-size: 13px; line-height: 1.65; margin: 0 0 22px; }
 .live-radar { width: 84px; height: 84px; display: grid; place-items: center; color: #67e8f9; border-radius: 50%; border: 1px solid rgba(103,232,249,.22); background: radial-gradient(circle, rgba(103,232,249,.13), transparent 65%); margin-bottom: 19px; position: relative; }
 .live-radar::after { content: ""; position: absolute; inset: -10px; border: 1px solid rgba(103,232,249,.09); border-radius: inherit; }
 .live-radar.is-scanning::after { animation: radar 1.6s ease-out infinite; }
@@ -767,6 +786,10 @@ footer strong { color: #8d98aa; letter-spacing: .1em; font-size: 11px; }
 .live-settings-panel span { display: grid; gap: 2px; }
 .live-settings-panel b { color: #e2e8f0; font-size: 11px; }
 .live-settings-panel small { color: #6f7c92; font-size: 9px; }
+/* Four providers and a sign-in command that can be long (and is there to be copied). */
+.voice-row.is-stacked { flex-direction: column; align-items: stretch; }
+.voice-row.is-stacked small { overflow-wrap: anywhere; user-select: text; }
+.voice-row.is-stacked .mode-toggle button { flex: 1; }
 .voice-row { cursor: default; justify-content: space-between; border-top: 1px solid rgba(255,255,255,.05); border-radius: 0; padding-top: 10px; }
 
 /* Death coach */

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { loadoutPrompt, validateLoadout, type LoadoutData } from "@/lib/loadout-research";
+import { loadLoadoutData, loadoutPrompt, validateLoadout, type LoadoutData } from "@/lib/loadout-research";
 
 let nextId = 1;
 const rune = (name: string) => ({ id: nextId++, name, icon: `perk-images/${name.replace(/\W/g, "")}.png` });
@@ -22,7 +22,7 @@ const data: LoadoutData = {
   ],
   spells: [
     { id: "SummonerFlash", key: 4, name: "Flash" }, { id: "SummonerHeal", key: 7, name: "Heal" }, { id: "SummonerDot", key: 14, name: "Ignite" },
-    { id: "SummonerBoost", key: 1, name: "Cleanse" }, { id: "SummonerTeleport", key: 12, name: "Teleport" },
+    { id: "SummonerSmite", key: 11, name: "Smite" }, { id: "SummonerBoost", key: 1, name: "Cleanse" }, { id: "SummonerTeleport", key: 12, name: "Teleport" },
   ],
 };
 const page = (overrides: Record<string, unknown> = {}) => ({
@@ -78,6 +78,36 @@ test("spells: names as sites write them, unknown and duplicate pairs dropped", (
   assert.equal(result.entry.spells[1].when, "vs poke");
 });
 
+test("spells: a jungler's pair has Smite and nobody else's does", () => {
+  const pairs = [{ spells: ["Flash", "Ignite"], pickRate: 60 }, { spells: ["Flash", "Smite"], pickRate: 40 }];
+  const names = (role: "JUNGLE" | "BOTTOM") => {
+    const result = validateLoadout(answer([page()], pairs), "Caitlyn", role, data);
+    assert.ok(result.ok);
+    return result.entry.spells.map((pair) => pair.spells.map((spell) => spell.name).join("+"));
+  };
+  assert.deepEqual(names("JUNGLE"), ["Flash+Smite"], "without Smite there is no jungle companion to buy");
+  assert.deepEqual(names("BOTTOM"), ["Flash+Ignite"]);
+});
+
+test("an answer about another champion is rejected", () => {
+  assert.equal(validateLoadout({ ...answer([page()]), champion: "Jinx" }, "Caitlyn", "BOTTOM", data).ok, false);
+});
+
+test("rune data: shards that failed to load are asked for again, not left out until the app restarts", async () => {
+  const original = globalThis.fetch;
+  let shardsUp = false;
+  const styles = { styles: [{ slots: [[1], [2], [3]].map((perks) => ({ type: "kStatMod", perks })) }] };
+  globalThis.fetch = (async (url: string) => {
+    if (/communitydragon/.test(url)) return shardsUp ? Response.json(/perkstyles/.test(url) ? styles : [1, 2, 3].map((id) => ({ id, name: `Shard ${id}` }))) : new Response("", { status: 503 });
+    return Response.json(/runesReforged/.test(url) ? [] : { data: {} });
+  }) as typeof fetch;
+  try {
+    assert.equal((await loadLoadoutData("99.1.1")).shards, null);
+    shardsUp = true;
+    assert.equal((await loadLoadoutData("99.1.1")).shards?.length, 3);
+  } finally { globalThis.fetch = original; }
+});
+
 test("shards that do not fit their rows are left out, the runes kept", () => {
   const result = validateLoadout(answer([page({ shards: ["Health", "Adaptive Force", "Attack Speed"] })]), "Caitlyn", "BOTTOM", data);
   assert.ok(result.ok);
@@ -87,6 +117,6 @@ test("shards that do not fit their rows are left out, the runes kept", () => {
 test("the prompt lists the real rune rows and spells", () => {
   const prompt = loadoutPrompt("Caitlyn", "BOTTOM", data);
   assert.match(prompt, /Precision: keystones Press the Attack, Lethal Tempo, Fleet Footwork, Conqueror; row 1: Absorb Life/);
-  assert.match(prompt, /Summoner spells: Flash, Heal, Ignite, Cleanse, Teleport/);
+  assert.match(prompt, /Summoner spells: Flash, Heal, Ignite, Smite, Cleanse, Teleport/);
   assert.match(prompt, /Stat shards: offense: Adaptive Force, Attack Speed, Ability Haste/);
 });

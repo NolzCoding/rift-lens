@@ -60,7 +60,8 @@ type RawHistory = { games?: { games?: RawGame[] } };
 
 const PAGE = 50;
 const MAX_LISTED = 100;
-const MAX_STORED = 300;
+/** Recorded games are stored here too, so a low cap pushes out the older games no recording has (~0.8 KB per game). */
+const MAX_STORED = 2000;
 /** Games shorter than this are remakes / early ends (same rule as recorded games). */
 const MIN_SECONDS = 180;
 const RUN_EVERY_MS = 10 * 60_000;

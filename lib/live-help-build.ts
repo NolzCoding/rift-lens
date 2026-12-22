@@ -135,6 +135,10 @@ function inTree(target: ItemInfo, id: number, catalog: ItemCatalog, depth = 0): 
   return (target.from ?? []).some((child) => child === id || (catalog.byId.has(child) && inTree(catalog.byId.get(child)!, id, catalog, depth + 1)));
 }
 
+/** How many copies of `id` the target's recipe tree uses. */
+const copiesNeeded = (target: ItemInfo, id: number, catalog: ItemCatalog, depth = 0): number => depth > 3 ? 0
+  : (target.from ?? []).reduce((sum, child) => sum + (child === id ? 1 : catalog.byId.has(child) ? copiesNeeded(catalog.byId.get(child)!, id, catalog, depth + 1) : 0), 0);
+
 const counts = (active: Active) => {
   const map = new Map<number, number>();
   for (const item of active.items) map.set(item.id, (map.get(item.id) ?? 0) + Math.max(1, item.count));
@@ -317,8 +321,9 @@ export function resolveBuys(review: Pick<LiveHelpAdvice, "buyOptions">, snapshot
     const targetClash = conflict(target.id, owned, [], recipe);
     if (targetClash) { warnLocked(target.name, targetClash.blocking.map((id) => catalog.byId.get(id)?.name ?? String(id))); continue; }
     let buy: { id: number; name: string; cost: number };
-    if (named && named.id !== target.id && inTree(target, named.id, catalog)) {
-      buy = { id: named.id, name: named.name, cost: named.cost };
+    // A component the player still needs, at its price now (owned pieces count); one they already have is the next step instead.
+    if (named && named.id !== target.id && (owned.get(named.id) ?? 0) < copiesNeeded(target, named.id, catalog)) {
+      buy = { id: named.id, name: named.name, cost: Math.max(0, named.cost - ownedValue(named, new Map(owned), catalog)) };
     } else {
       const costNow = Math.max(0, target.cost - ownedValue(target, new Map(owned), catalog));
       const step = target.from?.length && gold < costNow ? nextPurchaseToward(target, active, catalog) : null;

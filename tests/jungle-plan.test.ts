@@ -46,6 +46,13 @@ test("made-up camps and repeats are dropped; fewer than 2 real camps rejects the
   assert.equal(validateJunglePlan(answer({ clear: [{ camp: "Red Brambleback" }] }), "Sylas", "ranked", catalog).ok, false);
 });
 
+test("a plan for another champion is rejected; a patch named by year is stored as Data Dragon's number", () => {
+  assert.equal(validateJunglePlan(answer({ champion: "Lee Sin" }), "Sylas", "ranked", catalog).ok, false);
+  const named = validateJunglePlan(answer({ patch: "26.23" }), "Sylas", "ranked", catalog);
+  assert.ok(named.ok);
+  assert.equal(named.plan.patch, "16.23");
+});
+
 test("Swiftplay: a plan without a Swiftplay source is marked as the ranked one; times are checked", () => {
   const result = validateJunglePlan(answer({ mode: "swiftplay", modeSpecific: false, afterClear: { time: "99:00", note: "x" } }), "Sylas", "swiftplay", catalog);
   assert.ok(result.ok);
@@ -86,7 +93,7 @@ test("live: a Swiftplay jungler with Smite gets the stored Swiftplay plan, the t
   const memory = await mkdtemp(path.join(os.tmpdir(), "rift-lens-jungle-"));
   process.env.RIFT_LENS_MEMORY_DIR = memory;
   try {
-    const checked = validateJunglePlan(answer({ mode: "swiftplay", start: { items: ["Gustwalker Hatchling"], note: null }, firstBack: { time: "4:30", gold: null, buy: ["Tiamat"], note: null } }), "Warwick", "swiftplay", real);
+    const checked = validateJunglePlan(answer({ champion: "Warwick", mode: "swiftplay", start: { items: ["Gustwalker Hatchling"], note: null }, firstBack: { time: "4:30", gold: null, buy: ["Tiamat"], note: null } }), "Warwick", "swiftplay", real);
     assert.ok(checked.ok);
     await mkdir(path.join(memory, "jungle-plans"), { recursive: true });
     await writeFile(path.join(memory, "jungle-plans", "warwick-swiftplay.json"), JSON.stringify({ ...checked.plan, researchedAt: "2026-11-28T00:00:00.000Z", researchedOn: real.version, model: "test", durationMs: 0 }));

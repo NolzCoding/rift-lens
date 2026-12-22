@@ -140,7 +140,8 @@ export type EnemyProfile = {
   /** Health stacking (long fights): enemies with ≥ 800 bonus HP from items. */
   hpStack: ThreatSignal & { high: number };
   healing: ThreatSignal & { sources: string[] };
-  burstThreat: ThreatSignal & { threats: string[] };
+  /** `physical` = the heavy burst is all physical damage, so magic resist does not answer it. */
+  burstThreat: ThreatSignal & { threats: string[]; physical?: boolean };
   hardCc: ThreatSignal & { champions: string[] };
   poke: ThreatSignal & { champions: string[] };
   physicalShare: ThreatSignal & { share: number; lean: "physical" | "magic" | "mixed" };
@@ -519,6 +520,8 @@ export function enemyThreatProfile(enemies: EnemyInput[], data: EnemyStatsData, 
   let burstLevel: ThreatLevel = "none";
   const threats: string[] = [];
   const burstReasons: Array<{ text: string; weight: number }> = [];
+  /** Damage types of the threats that make the signal heavy: a lesser one joining does not change what answers it. */
+  const heavyDamage: Array<string | undefined> = [];
   enemies.forEach((enemy, index) => {
     const stats = estimates[index].stats;
     const capable = isDiver(traitsOf[index]) || championBase(data, enemy.champion)?.tags[0] === "Assassin"
@@ -533,7 +536,7 @@ export function enemyThreatProfile(enemies: EnemyInput[], data: EnemyStatsData, 
     const some = signs.length >= 1 || stats.lethality >= t.lethality;
     if (!heavy && !some) return;
     threats.push(enemy.champion);
-    if (heavy) burstLevel = "heavy";
+    if (heavy) { burstLevel = "heavy"; heavyDamage.push(enemy.damageProfile); }
     else if (burstLevel === "none") burstLevel = "some";
     const damage = stats.lethality >= t.lethality ? `${stats.lethality} lethality` : stats.abilityPower >= 100 ? `~${round(stats.abilityPower, 10)} AP` : "";
     const text = [enemy.champion, ...signs.slice(0, 2), damage].filter(Boolean).join(", ");
@@ -577,6 +580,7 @@ export function enemyThreatProfile(enemies: EnemyInput[], data: EnemyStatsData, 
     burstThreat: {
       level: burstLevel, score: threats.length, reasons: burstReasons.slice(0, 2).map((entry) => entry.text),
       counter: burstLevel === "none" ? "" : "defensive item earlier", threats,
+      physical: heavyDamage.length > 0 && heavyDamage.every((damage) => damage === "physical"),
     },
     hardCc: {
       level: ccLevel, score: ccScore,

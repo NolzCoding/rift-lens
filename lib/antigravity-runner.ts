@@ -3,6 +3,7 @@ import { access, mkdir, readdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { aiProblem } from "@/lib/ai-failure";
 import { conformToSchema, extractJson, parseCliEnvelope, type JsonSchema } from "@/lib/ai-json";
 import { CodexRunError, type CodexJsonOptions } from "@/lib/codex-runner";
 import { HIDDEN_START_FAILED, spawnHidden } from "@/lib/hidden-desktop";
@@ -121,12 +122,12 @@ function runAgy(binary: AgyCommand, args: string[], cwd: string, input: string |
     child.stdout.on("data", capture("stdout"));
     child.stderr.on("data", capture("stderr"));
     child.stdin.on("error", () => { /* the CLI may exit before reading all of stdin */ });
-    child.on("error", (error) => { clearTimeout(timer); reject(new CodexRunError("Antigravity CLI could not be started.", error.message)); });
+    child.on("error", (error) => { clearTimeout(timer); reject(new CodexRunError("Antigravity CLI could not be started.", error.message, "setup")); });
     child.on("close", (code) => {
       clearTimeout(timer);
       if (stopped === "timeout") reject(new CodexRunError(`Antigravity took longer than ${Math.round(timeoutMs / 1000)} seconds and was stopped.`));
       else if (stopped === "output") reject(new CodexRunError("Antigravity returned too much output and was stopped."));
-      else if (code === HIDDEN_START_FAILED && !stdout) reject(new CodexRunError("Antigravity CLI could not be started.", stderr.slice(-300)));
+      else if (code === HIDDEN_START_FAILED && !stdout) reject(new CodexRunError("Antigravity CLI could not be started.", stderr.slice(-300), "setup"));
       else resolve({ stdout, stderr, code });
     });
     child.stdin.end(input ?? "");
@@ -163,24 +164,24 @@ type Envelope = ReturnType<typeof parseCliEnvelope> & { status?: string };
 function failureFrom(result: { stdout: string; stderr: string; code: number | null }, envelope: Envelope | null) {
   const message = typeof envelope?.error === "string" ? envelope.error : envelope?.error?.message || "";
   const tail = `${message}\n${result.stderr}`.trim();
-  if (/authentication required|not (signed|logged) in|sign.?in|log.?in|oauth|credential/i.test(tail)) {
+  const problem = aiProblem(tail);
+  if (problem === "limit") return new CodexRunError("Antigravity's usage limit was reached. Try again later or switch the AI provider.", tail.slice(-1200), "limit");
+  if (problem === "setup") {
     state.signedIn = false;
-    return new CodexRunError("Antigravity CLI is not signed in with Google.", `${AGY_SIGN_IN_HINT}${message ? ` (${message.slice(0, 300)})` : ""}`);
-  }
-  if (/quota|credits?|rate.?limit|429|RESOURCE_EXHAUSTED|usage limit/i.test(tail)) {
-    return new CodexRunError("Antigravity's usage limit was reached. Try again later or switch the AI provider to Codex.", tail.slice(-1200));
+    return new CodexRunError("Antigravity CLI is not signed in with Google.", `${AGY_SIGN_IN_HINT}${message ? ` (${message.slice(0, 300)})` : ""}`, "setup");
   }
   return new CodexRunError("Antigravity CLI could not finish the analysis.", tail.slice(-1600) || `exit code ${result.code}`);
 }
 
 /**
  * One headless agy turn, prompt on stdin. When that produced no envelope at all (a CLI that wants `-p`), it is repeated
- * once with the prompt as the `-p` argument if it fits on a command line.
+ * once with the prompt as the `-p` argument if it fits on a command line. Not when it named the reason (signed out,
+ * usage limit): the same call would only fail again.
  */
 async function turn(binary: AgyCommand, base: string[], cwd: string, prompt: string, deadline: number) {
   let result = await runAgy(binary, base, cwd, prompt, deadline - Date.now());
   let envelope = parseCliEnvelope(result.stdout) as Envelope | null;
-  if (!envelope && prompt.length <= ARGUMENT_PROMPT_LIMIT && deadline - Date.now() > 15_000 && !/authentication required/i.test(result.stderr)) {
+  if (!envelope && prompt.length <= ARGUMENT_PROMPT_LIMIT && deadline - Date.now() > 15_000 && !aiProblem(result.stderr)) {
     result = await runAgy(binary, ["-p", prompt, ...base], cwd, null, deadline - Date.now());
     envelope = parseCliEnvelope(result.stdout) as Envelope | null;
   }
@@ -190,7 +191,7 @@ async function turn(binary: AgyCommand, base: string[], cwd: string, prompt: str
 /** One headless agy turn: schema in the prompt, JSON pulled from `response`, one retry when it does not fit. */
 export async function runAntigravityJson(options: CodexJsonOptions): Promise<unknown> {
   const binary = await agyBinary();
-  if (!binary) throw new CodexRunError("Antigravity CLI was not found on this computer.", AGY_INSTALL_HINT);
+  if (!binary) throw new CodexRunError("Antigravity CLI was not found on this computer.", AGY_INSTALL_HINT, "setup");
   const schema = JSON.parse(await readFile(options.schemaPath, "utf8")) as JsonSchema;
   const webSearch = options.webSearch === true;
   const cwd = await workspace(options.cacheRoot);

@@ -2,17 +2,23 @@ import { spawn } from "node:child_process";
 import { access, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import type { AiProblem } from "@/lib/ai-failure";
+
 // Spawns the local Codex CLI (ChatGPT login, never an API key) for one structured JSON answer.
 // Process-wide state lives on globalThis so `next dev` route reloads keep the warm login/home cache.
 
 const MAX_OUTPUT = 1_000_000;
 const LOGIN_TTL_MS = 10 * 60_000;
 
+/** `problem` is set when the provider itself could not answer (see AiProblem): research then pauses instead of counting a failure. */
 export class CodexRunError extends Error {
-  constructor(message: string, readonly details = "") { super(message); }
+  constructor(message: string, readonly details = "", readonly problem?: AiProblem) { super(message); }
 }
 
-type RunnerState = { homes: Map<string, Promise<string>>; logins: Map<string, number>; executable?: Promise<string> };
+/** Codex's own limit message on stderr; the log above it can quote web pages, so only its last lines count. */
+const CODEX_LIMIT = /usage limit|rate limit (?:reached|exceeded)|(?:hit|reached) your\b[^.\n]{0,40}\blimit|quota exceeded/i;
+
+type RunnerState = { homes: Map<string, Promise<string>>; logins: Map<string, number> };
 const state: RunnerState = ((globalThis as { __riftLensCodexRunner?: RunnerState }).__riftLensCodexRunner ??= { homes: new Map(), logins: new Map() });
 
 function cleanEnvironment(codexHome?: string) {
@@ -31,12 +37,13 @@ async function firstExisting(candidates: Array<string | undefined>) {
   return process.platform === "win32" ? "codex.exe" : "codex";
 }
 
+/** Looked up on every call (a few file checks): Codex can be installed or updated while Rift Lens runs. */
 export function codexExecutable() {
   const localBinary = process.platform === "win32"
     ? path.join(process.cwd(), "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe")
     : path.join(process.cwd(), "node_modules", ".bin", "codex");
   const bundled = process.env.APPDATA ? path.join(process.env.APPDATA, "npm", "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "codex", "codex.exe") : undefined;
-  return state.executable ??= firstExisting([process.env.RIFT_LENS_CODEX_PATH, localBinary, process.env.CODEX_CLI_PATH, bundled]);
+  return firstExisting([process.env.RIFT_LENS_CODEX_PATH, localBinary, process.env.CODEX_CLI_PATH, bundled]);
 }
 
 function userAuthPath() {
@@ -61,10 +68,10 @@ export async function withSyncedAuth<T>(codexHome: string, run: () => Promise<T>
   const source = userAuthPath();
   const isolated = path.join(codexHome, "auth.json");
   const before = source ? await readText(source) : null;
-  if (!before) throw new CodexRunError("Rift Lens could not locate your Codex ChatGPT login.", "Run `codex login` once, then try again.");
+  if (!before) throw new CodexRunError("Rift Lens could not locate your Codex ChatGPT login.", "Run `codex login` once, then try again.", "setup");
   if (await readText(isolated) !== before) {
     try { await writeAtomic(isolated, before); }
-    catch { throw new CodexRunError("Rift Lens could not copy your Codex ChatGPT login into its isolated local runtime.", "Run `codex login` once, then try again."); }
+    catch { throw new CodexRunError("Rift Lens could not copy your Codex ChatGPT login into its isolated local runtime.", "Run `codex login` once, then try again.", "setup"); }
   }
   try { return await run(); }
   finally {
@@ -107,11 +114,12 @@ export function runCodex(executable: string, args: string[], cwd: string, input:
     };
     child.stdout.on("data", capture("stdout"));
     child.stderr.on("data", capture("stderr"));
-    child.on("error", (error) => { clearTimeout(timer); reject(new CodexRunError("Codex could not be started.", error.message)); });
+    child.on("error", (error) => { clearTimeout(timer); reject(new CodexRunError("Codex could not be started.", error.message, "setup")); });
     child.on("close", (code) => {
       clearTimeout(timer);
       if (timedOut) reject(new CodexRunError(`Codex took longer than ${Math.round(timeoutMs / 1000)} seconds and was stopped.`));
       else if (stdout.length + stderr.length > MAX_OUTPUT) reject(new CodexRunError("Codex returned too much output and was stopped."));
+      else if (code !== 0 && CODEX_LIMIT.test(stderr.slice(-600))) reject(new CodexRunError("Codex's usage limit was reached. Try again later or switch the AI provider.", stderr.slice(-600), "limit"));
       else if (code !== 0) reject(new CodexRunError("Codex could not finish the live analysis.", stderr.slice(-1600)));
       else resolve({ stdout, stderr });
     });
@@ -126,7 +134,7 @@ export async function assertChatGptLogin(executable: string, cwd: string, codexH
   state.logins.delete(codexHome);
   const result = await withSyncedAuth(codexHome, () => runCodex(executable, ["login", "status"], cwd, undefined, 15_000, codexHome));
   if (!/logged in using chatgpt/i.test(`${result.stdout}\n${result.stderr}`)) {
-    throw new CodexRunError("HELP ME requires Codex signed in with ChatGPT.", "Run `codex login` and choose ChatGPT sign-in.");
+    throw new CodexRunError("Codex is not signed in with ChatGPT.", "Run `codex login` and choose ChatGPT sign-in.", "setup");
   }
   state.logins.set(codexHome, Date.now());
 }
@@ -180,6 +188,7 @@ export async function runCodexJson(options: CodexJsonOptions): Promise<unknown> 
   try {
     result = await withSyncedAuth(codexHome, () => runCodex(executable, args, path.join(options.cacheRoot, "runtime"), options.prompt, options.timeoutMs, codexHome));
   } catch (error) {
+    if (error instanceof CodexRunError && error.problem) throw error;
     forgetLogin(codexHome);
     // Turn an opaque exec failure into the actionable login message when that is the cause.
     if (error instanceof CodexRunError && !/longer than|too much output/.test(error.message)) await assertChatGptLogin(executable, options.cacheRoot, codexHome, true);

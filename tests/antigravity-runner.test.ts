@@ -1,7 +1,7 @@
 // Antigravity CLI runner (lib/antigravity-runner.ts) against a fake `agy` that behaves like the documented headless mode.
 // Run: node --import ./scripts/alias.mjs --experimental-transform-types --no-warnings --test tests/antigravity-runner.test.ts
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
@@ -64,6 +64,18 @@ test("antigravity: a reply that does not fit the schema is asked for once more, 
   assert.deepEqual(await run(), { answer: "fixed", items: [] });
   await fakeAgy("worse", `envelope("no json here");`);
   await assert.rejects(run, /could not read/);
+});
+
+test("antigravity: an ordinary crash is not called a sign-in problem because its log says 'Logging' or 'Loaded cached credentials'", async () => {
+  await fakeAgy("crash", `process.stdout.write(JSON.stringify({ status: "ERROR", error: "internal error" }) + "\\n"); process.stderr.write("Loaded cached credentials.\\nLogging to agy.log\\n"); process.exit(1);`);
+  await assert.rejects(run, (error: Error & { problem?: string }) => /could not finish/.test(error.message) && error.problem === undefined);
+});
+
+test("antigravity: a usage limit without an envelope is not asked a second time through -p", async () => {
+  const calls = path.join(folder, "calls.txt");
+  await fakeAgy("limit-stderr", `process.getBuiltinModule("node:fs").appendFileSync(${JSON.stringify(calls)}, "x"); process.stderr.write("429 RESOURCE_EXHAUSTED: out of quota"); process.exit(1);`);
+  await assert.rejects(run, (error: Error & { problem?: string }) => /usage limit/.test(error.message) && error.problem === "limit");
+  assert.equal((await readFile(calls, "utf8")).length, 1);
 });
 
 test("antigravity: a non-success status or a usage limit is reported, not parsed", async () => {

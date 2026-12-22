@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
+  ChevronDown,
   CircleDashed,
   Clock3,
   Crosshair,
@@ -33,6 +34,7 @@ import { Button } from "@/components/ui/button";
 import type { ResearchJob, ResearchOverview, StoredResearch } from "@/lib/build-research";
 import type { ProfileImports, StoredImport } from "@/lib/item-set-import";
 import type { ProfileSettings } from "@/lib/memory-store";
+import { csText } from "@/lib/live-coach";
 import { buildCheck, NEW_CHAMPION_GAMES, selectMetaBuild, type BuildCheck, type MetaBuild } from "@/lib/meta-builds";
 import type { LearnedBuild, LearnedChampionProfile, RecentGame, StoredProfile } from "@/lib/player-profile";
 import type { ChampionProfile, PlayerFocus } from "@/lib/types";
@@ -202,7 +204,7 @@ function BuildData({ champion, meta, stored, job, running, busy, onRefresh }: {
       <div className="profile-path">
         <span>{origin}</span>
         <Button type="button" variant="ghost" disabled={busy || researching || otherRunning} onClick={onRefresh}
-          title={otherRunning ? "Another research is running" : "Search op.gg, lolalytics, u.gg… for the current-patch build (uses your Codex allowance)"}>
+          title={otherRunning ? "Another research is running" : "Search op.gg, lolalytics, u.gg… for the current-patch build (uses your AI provider's allowance)"}>
           {researching ? <LoaderCircle size={13} className="animate-spin" /> : <Globe size={13} />} Refresh build data
         </Button>
       </div>
@@ -210,7 +212,7 @@ function BuildData({ champion, meta, stored, job, running, busy, onRefresh }: {
       {meta && meta.sources.length > 0 && (
         <p className="profile-quiet">
           Sources:{" "}
-          {meta.sources.map((source, index) => (
+          {meta.sources.filter((source, index, all) => all.findIndex((other) => (other.site || other.name) === (source.site || source.name)) === index).map((source, index) => (
             <span key={source.url}>{index ? " · " : ""}<a href={source.url} target="_blank" rel="noreferrer" title={source.read || source.name}>{source.site || source.name} <ExternalLink size={9} /></a></span>
           ))}
         </p>
@@ -222,8 +224,10 @@ function BuildData({ champion, meta, stored, job, running, busy, onRefresh }: {
   );
 }
 
-function ChampionCard({ champion, profile, settings, imported, catalog, research, busy, onSave, onSaveBuild, onRefreshBuild }: {
+/** One line per champion (results and usual build); the rest opens on click and stays mounted, so unsaved edits survive closing it. */
+function ChampionCard({ champion, defaultOpen, profile, settings, imported, catalog, research, busy, onSave, onSaveBuild, onRefreshBuild }: {
   champion: string;
+  defaultOpen: boolean;
   profile: ChampionProfile | null;
   settings: ProfileSettings;
   imported: StoredImport | null;
@@ -234,6 +238,8 @@ function ChampionCard({ champion, profile, settings, imported, catalog, research
   onSaveBuild: (build: string[], label: string) => void;
   onRefreshBuild: () => void;
 }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [opened, setOpened] = useState(defaultOpen);
   const decided = profile ? profile.wins + profile.losses : 0;
   const learnedProfile = profile as LearnedChampionProfile | null;
   const fromHistory = learnedProfile?.sources?.history || 0;
@@ -248,15 +254,20 @@ function ChampionCard({ champion, profile, settings, imported, catalog, research
   const check = !meta || !learnedProfile ? null : finished.length
     ? buildCheck(meta, { finished, boots: learnedProfile.boots, games: learnedProfile.buildGames ?? learnedProfile.games }) : learnedProfile.buildCheck ?? null;
   return (
-    <article className="profile-champion">
-      <div className="profile-champion-head">
+    <article className={`profile-champion${open ? " is-open" : ""}`}>
+      <button type="button" className="profile-champion-head" aria-expanded={open} onClick={() => { setOpen((value) => !value); setOpened(true); }}>
         <div className="champion-avatar">{champion.slice(0, 2).toUpperCase()}</div>
         <div>
           <h3>{champion}</h3>
           <small>{profile ? `${profile.games} game${profile.games === 1 ? "" : "s"} · ${profile.wins}W ${profile.losses}L${fromHistory ? ` · ${profile.games - fromHistory} recorded, ${fromHistory} from match history` : ""}` : "No games recorded yet"}</small>
+          {!open && (learnedProfile?.learned?.path?.items.length || job?.state === "researching") ? (
+            <small className="profile-champion-path">{job?.state === "researching" ? "Researching the build…" : learnedProfile!.learned!.path!.items.join(" › ")}</small>
+          ) : null}
         </div>
         {profile && <Badge tone={decided && profile.wins / decided >= 0.5 ? "good" : decided ? "bad" : "neutral"}>{rate(profile.wins, decided)} WR</Badge>}
-      </div>
+        <ChevronDown size={16} className="profile-champion-chevron" />
+      </button>
+      {opened && <div hidden={!open}>
       <div className="profile-subhead profile-subhead-gap"><Globe size={12} /> Build data</div>
       <BuildData champion={champion} meta={meta} stored={stored} job={job} running={research.running} busy={busy} onRefresh={onRefreshBuild} />
       {profile && (
@@ -264,7 +275,7 @@ function ChampionCard({ champion, profile, settings, imported, catalog, research
           <div className="profile-stat-row">
             <div><span>KDA</span><strong>{profile.avg.kills}/{profile.avg.deaths}/{profile.avg.assists}</strong></div>
             <div><span>CS</span><strong>{profile.avg.cs}</strong></div>
-            <div><span>CS@10</span><strong>{profile.avgCsAt10 ?? "—"}</strong></div>
+            <div><span>CS@10</span><strong>{profile.avgCsAt10 === null ? "—" : `~${profile.avgCsAt10}`}</strong></div>
             <div><span>1st item</span><strong>{clock(profile.avgFirstItemTime)}</strong></div>
           </div>
           {meta && (
@@ -320,6 +331,7 @@ function ChampionCard({ champion, profile, settings, imported, catalog, research
         <summary><NotebookPen size={12} /> Preferences & notes</summary>
         <ChampionPreferences champion={champion} settings={settings} busy={busy} onSave={onSave} />
       </details>
+      </div>}
     </article>
   );
 }
@@ -395,8 +407,14 @@ export function ProfileView({ initial }: { initial: ProfilePayload }) {
               ? <>Play a game with <a href="/live">/live</a> open and it will be recorded: purchases, deaths, CS at 10, build order and result. The live coach then uses your usual builds, matchups and recurring mistakes.</>
               : <>{sources && (
                   <><b>{sources.recorded} recorded</b> with the live screen open{sources.history ? <> · <b>{sources.history} from the League client&apos;s match history</b></> : null}{sources.linked ? ` (${sources.linked} recorded game${sources.linked === 1 ? " was" : "s were"} also in match history and counted once)` : ""}. </>
-                )}Every game played with the live screen open is stored on this PC; games from the client&apos;s match history add results and final items (no purchase order or deaths). Remakes (under 3:00) never count, games under 5 minutes stay out of stats, partial games (live screen opened late) count for results but not build learning, and ARAM/Arena games are listed but kept out of build, matchup and issue stats. Updated {new Date(profile.updatedAt).toLocaleString()}.</>}
+                )}Updated {new Date(profile.updatedAt).toLocaleString()}.</>}
           </p>
+          {!empty && (
+            <details className="profile-details profile-what-counts">
+              <summary>What counts</summary>
+              <p className="profile-quiet">Every game played with the live screen open is stored on this PC; games from the client&apos;s match history add results and final items (no purchase order or deaths). Remakes (under 3:00) never count, games under 5 minutes stay out of stats, partial games (live screen opened late) count for results but not build learning, and ARAM/Arena games are listed but kept out of build, matchup and issue stats.</p>
+            </details>
+          )}
         </div>
         <div className="profile-hero-actions">
           <Button variant="ghost" disabled={busy} onClick={() => run("Profile rebuilt.", "POST", { action: "rebuild" })}>
@@ -460,6 +478,7 @@ export function ProfileView({ initial }: { initial: ProfilePayload }) {
             <ChampionCard
               key={champion}
               champion={champion}
+              defaultOpen={extraChampions.some((name) => key(name) === key(champion))}
               profile={profile.champions.find((entry) => key(entry.champion) === key(champion)) || null}
               settings={settings}
               imported={importFor(champion)}
@@ -476,7 +495,7 @@ export function ProfileView({ initial }: { initial: ProfilePayload }) {
 
       <div className="profile-grid">
         <section className="profile-panel">
-          <div className="profile-panel-title"><div><span className="eyebrow">Lane matchups</span><h2>Who you laned against</h2></div><Swords size={18} /></div>
+          <div className="profile-panel-title"><div><span className="eyebrow">Matchups</span><h2>Who you played against in your role</h2></div><Swords size={18} /></div>
           {profile.matchups.length ? (
             <table className="profile-table">
               <thead><tr><th>Matchup</th><th>Games</th><th>Win rate</th><th>Deaths to them</th></tr></thead>
@@ -518,14 +537,14 @@ export function ProfileView({ initial }: { initial: ProfilePayload }) {
                   </strong>
                   <small>{new Date(game.startedAt).toLocaleString()}</small>
                 </div>
-                <div className="profile-game-stats"><span>{game.final.kills}/{game.final.deaths}/{game.final.assists}</span><span>{game.final.cs} CS</span><span><Clock3 size={11} /> {clock(game.durationSeconds)}</span></div>
+                <div className="profile-game-stats"><span>{game.final.kills}/{game.final.deaths}/{game.final.assists}</span><span title={game.csExact ? undefined : "The live feed counts CS in steps of 10"}>{game.csExact ? game.final.cs : csText(game.final.cs)} CS</span><span><Clock3 size={11} /> {clock(game.durationSeconds)}</span></div>
                 <div className="profile-game-focus">
-                  {game.focusResult ? (
+                  {game.focusResult && (
                     <>
                       {game.focusResult.met === true ? <CheckCircle2 size={13} className="met" /> : game.focusResult.met === false ? <XCircle size={13} className="missed" /> : <CircleDashed size={13} />}
                       <span title={game.focusResult.title}>{game.focusResult.detail}</span>
                     </>
-                  ) : <span className="profile-quiet-inline">No focus</span>}
+                  )}
                 </div>
               </div>
             ))}

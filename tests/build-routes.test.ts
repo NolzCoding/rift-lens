@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { validateResearch, type RawResearch } from "@/lib/build-research";
-import { committedRoute, gameRoute, rankRoutes, resetRouteMemory, routeFeatures, type RouteChampion, type RouteItem } from "@/lib/build-routes";
+import { CHOICE_HOURS, committedRoute, gameRoute, rankRoutes, resetRouteMemory, routeFeatures, type RouteChampion, type RouteItem } from "@/lib/build-routes";
 import type { ItemCatalog, ItemInfo } from "@/lib/live-game";
 import { hasFreshMetaBuild, withRoute, type MetaBuild, type MetaSlot } from "@/lib/meta-builds";
 
@@ -151,4 +151,16 @@ test("research: a distinct route is kept with its own slots; one that repeats th
   const unknown = validateResearch(research([rawRoute("Tank", ["Made Up Item", "Kraken Slayer", "Nashor's Tooth"])]), { catalog, version: "16.21.1", champion: "Katarina", role: "MIDDLE", researchedAt: "2026-11-09T10:00:00.000Z" });
   assert.ok(unknown.ok);
   assert.deepEqual(unknown.build.routes, [], "routes checked (empty), the made-up one dropped");
+});
+
+test("in a game: a choice that runs out mid-game still holds for that game, not for the next one", () => {
+  resetRouteMemory();
+  const state = (globalThis as unknown as { __riftLensRouteChoicesV1: { choices: Record<string, { champion: string; route: string; at: string }> } }).__riftLensRouteChoicesV1;
+  const picked = Date.parse("2026-12-06T18:00:00Z");
+  state.choices.katarina = { champion: "Katarina", route: "on-hit", at: new Date(picked).toISOString() };
+  const late = picked + CHOICE_HOURS * 3600_000 - 60_000;
+  assert.deepEqual(gameRoute("game-1", "Katarina", katarina, rank([]), [], late), { route: "on-hit", source: "choice" });
+  assert.deepEqual(gameRoute("game-1", "Katarina", katarina, rank([]), [], late + 120_000), { route: "on-hit", source: "choice" });
+  assert.deepEqual(gameRoute("game-2", "Katarina", katarina, rank([]), [], late + 120_000), { route: "main", source: "recommended" });
+  resetRouteMemory();
 });

@@ -141,5 +141,6 @@ export function deriveFirstBack(record: Pick<GameRecord, "purchases">): string[]
 
 /** Modes whose itemization or lanes do not transfer to Summoner's Rift stats. */
 export function isOffRiftMode(record: Pick<GameRecord, "mode" | "modeLabel">) {
-  return /aram|arena|cherry|urf|nexusblitz|ultbook|swarm|strawberry|brawl/i.test(`${record.mode} ${record.modeLabel}`);
+  // Riot names other modes with code words (KIWI = ARAM: Mayhem, CHERRY = Arena), so only the known Rift modes count.
+  return Boolean(record.mode) && !/^(classic|swiftplay)$/i.test(record.mode);
 }

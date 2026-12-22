@@ -1,22 +1,24 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { ChampionEntry } from "@/lib/champion-data";
-import { memoryRoot } from "@/lib/memory-store";
+import { memoryRoot, writeJsonAtomic } from "@/lib/memory-store";
 import type { MetaRole } from "@/lib/meta-builds";
 
 // How often each champion is played in each role, and a guess of the enemy team's roles in champ select (Riot hides
 // them there). Play rates come from Meraki Analytics' public champion rates (keyed by Riot's numeric champion id; it
-// lags a few patches, which hardly moves who plays where), cached on disk for a week; a champion it does not know falls
-// back to its Data Dragon class (Marksman → bot lane…).
+// lags a few patches, which hardly moves who plays where), cached on disk and refreshed weekly in the background, with a
+// copy in the app (lib/role-rates-fallback.json) until the first download; a champion it does not know falls back to its
+// Data Dragon class (Marksman → bot lane…).
 
 export const ROLES: MetaRole[] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 const RATES_URL = "https://cdn.merakianalytics.com/riot/lol/resources/latest/en-US/championrates.json";
 const REFRESH_MS = 7 * 24 * 3600_000;
 const cacheFile = () => path.join(memoryRoot(), "cache", "championrates.json");
+const fallbackFile = () => path.join(process.cwd(), "lib", "role-rates-fallback.json");
 
 export type RoleOdds = Record<MetaRole, number>;
-type RatesFile = { fetchedAt: string; patch: string | null; rates: Record<string, Partial<Record<MetaRole, number>>> };
+export type RatesFile = { fetchedAt: string; patch: string | null; rates: Record<string, Partial<Record<MetaRole, number>>> };
 type RatesState = { file: RatesFile | null; loading: Promise<RatesFile | null> | null; checkedAt: number };
 const state: RatesState = ((globalThis as { __riftLensRoleRatesV1?: RatesState }).__riftLensRoleRatesV1 ??= { file: null, loading: null, checkedAt: 0 });
 
@@ -31,28 +33,28 @@ async function fetchRates(): Promise<RatesFile | null> {
   return Object.keys(rates).length ? { fetchedAt: new Date().toISOString(), patch: payload.patch || null, rates } : null;
 }
 
-/** The play-rate table: memory, then the disk cache, refreshed from the CDN when a week old. Null when neither works. */
-export function loadRoleRates(): Promise<RatesFile | null> {
-  const stale = !state.file || Date.now() - Date.parse(state.file.fetchedAt) > REFRESH_MS;
-  if (!stale) return Promise.resolve(state.file);
-  // At most one attempt every 10 minutes after a failure.
-  if (state.loading || Date.now() - state.checkedAt < 10 * 60_000) return state.loading || Promise.resolve(state.file);
+const readRates = (file: string) => readFile(file, "utf8").then((text) => JSON.parse(text) as RatesFile).then((stored) => stored?.rates && typeof stored.rates === "object" ? stored : null).catch(() => null);
+
+/** At most one download every 10 minutes, when the table is a week old. Nobody waits for it: champ select polls use what is there. */
+function refreshRates() {
+  if ((state.file && Date.now() - Date.parse(state.file.fetchedAt) < REFRESH_MS) || Date.now() - state.checkedAt < 10 * 60_000) return;
   state.checkedAt = Date.now();
-  state.loading = (async () => {
-    let file = state.file;
-    if (!file) file = await readFile(cacheFile(), "utf8").then((text) => JSON.parse(text) as RatesFile).catch(() => null);
-    if (!file || Date.now() - Date.parse(file.fetchedAt) > REFRESH_MS) {
-      const fresh = await fetchRates().catch(() => null);
-      if (fresh) {
-        file = fresh;
-        await mkdir(path.dirname(cacheFile()), { recursive: true }).then(() => writeFile(cacheFile(), JSON.stringify(fresh), "utf8")).catch(() => undefined);
-      }
-    }
-    state.file = file;
-    return file;
-  })().finally(() => { state.loading = null; });
-  return state.loading;
+  void fetchRates().then(async (fresh) => {
+    if (!fresh) return;
+    state.file = fresh;
+    await writeJsonAtomic(cacheFile(), fresh);
+  }).catch(() => undefined);
 }
+
+/** The play-rate table: memory, then the disk cache, then the app's own copy. Null only when none can be read. */
+export async function loadRoleRates(): Promise<RatesFile | null> {
+  if (!state.file) await (state.loading ??= (async () => state.file = await readRates(cacheFile()) || await readRates(fallbackFile()))().finally(() => { state.loading = null; }));
+  refreshRates();
+  return state.file;
+}
+
+/** The table when loadRoleRates() has run in this process, without waiting. */
+export const knownRoleRates = () => state.file;
 
 /** Data Dragon class → the role such champions usually play (only for champions the play-rate table lacks). */
 function classRole(entry: Pick<ChampionEntry, "tags">): MetaRole {

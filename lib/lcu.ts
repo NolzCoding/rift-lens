@@ -80,6 +80,11 @@ function lcuGet<T>(auth: Credentials, endpoint: string, timeoutMs = 3000): Promi
       headers: { Accept: "application/json", Authorization: `Basic ${Buffer.from(`riot:${auth.password}`).toString("base64")}` },
     }, (response) => {
       let body = "";
+      // Names and item set titles can hold characters that are split over two chunks.
+      response.setEncoding("utf8");
+      // Cut off half way (the client closed, the timeout, too much data): no "end" and no error on the request follow.
+      response.on("error", () => resolve(null));
+      response.on("close", () => resolve(null));
       response.on("data", (chunk) => { body += chunk; if (body.length > 4_000_000) req.destroy(); });
       response.on("end", () => {
         // 401 means the cached token belongs to a previous client session.

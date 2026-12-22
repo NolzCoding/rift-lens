@@ -32,6 +32,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { csText } from "@/lib/live-coach";
 import { impactBadge, reviewInsights, type Fact, type PriorityIcon } from "@/lib/replay-insights";
 import { sampleAnalysis } from "@/lib/sample-data";
 import type { AiReviewEnvelope, BuildReview, DeepMetrics, Player, RecordedTimeline, ReplayAnalysis } from "@/lib/types";
@@ -164,7 +165,7 @@ function RecordedCard({ recorded }: { recorded: RecordedTimeline }) {
           <div className="flex items-center gap-2"><Radio size={15} className="text-cyan-300" /><span className="eyebrow">Recorded live by Rift Lens</span></div>
           <CardTitle className="mt-2 text-lg">Your purchases and deaths</CardTitle>
           <CardDescription>
-            {recorded.csAt10 != null ? `${recorded.csAt10} CS at 10:00${recorded.csAt10Average != null ? ` (your average on this champion: ${recorded.csAt10Average})` : ""}. ` : ""}
+            {recorded.csAt10 != null ? `${csText(recorded.csAt10)} CS at 10:00${recorded.csAt10Average != null ? ` (your average on this champion: about ${recorded.csAt10Average})` : ""}. ` : ""}
             {recorded.partial ? "The recording has gaps, so a few events may be missing." : "Matched to this replay by game id and start time."}
           </CardDescription>
         </div>

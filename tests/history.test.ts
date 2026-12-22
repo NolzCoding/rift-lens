@@ -7,8 +7,8 @@ import { test } from "node:test";
 import type { ChampionEntry, ChampionIndex } from "@/lib/champion-data";
 import { isRealMatch, parseHistoryGame, type HistoryGame } from "@/lib/history-import";
 import { getItemCatalog } from "@/lib/live-game";
-import { emptySettings } from "@/lib/memory-store";
-import { buildBrief, computeProfile, type LearnedChampionProfile } from "@/lib/player-profile";
+import { emptySettings, isOffRiftMode } from "@/lib/memory-store";
+import { buildBrief, computeProfile, type LearnedChampionProfile, type RecentGame } from "@/lib/player-profile";
 import type { GameRecord } from "@/lib/types";
 
 const catalog = await getItemCatalog();
@@ -54,7 +54,7 @@ test("recorded copy wins over its match-history copy; history-only games count f
   assert.equal(champ.games, 4);
   assert.equal(champ.wins, 2);
   assert.equal(champ.losses, 2);
-  assert.equal(champ.avgCsAt10, 40, "CS@10 stays recorded-only");
+  assert.equal(champ.avgCsAt10, 45, "CS@10 stays recorded-only; a reading of 40 is 40-49, so its middle is averaged");
   assert.deepEqual(champ.buildPaths.map((path) => path.games).reduce((a, b) => a + b, 0), 2, "build paths stay recorded-only");
   // Matchups need deaths: recorded only.
   assert.equal(profile.matchups.reduce((sum, entry) => sum + entry.games, 0), 2);
@@ -157,4 +157,35 @@ test("detail parse: completed items in slot order, boots apart, trinket/componen
   assert.deepEqual(game.enemies, ["Jinx"]);
   assert.equal(game.position, null, "Swiftplay lanes are not trusted");
   assert.equal(game.laneOpponent, null);
+});
+
+test("a linked match-history copy fills in what the recording missed: exact CS, final K/D/A, length and an unknown result", () => {
+  // The page closed at 12:40 of an 18:11 game: the recorder never saw the end.
+  const cut = record(1, ["The Collector"], { result: "unknown", partial: true, durationSeconds: 760, final: { kills: 1, deaths: 3, assists: 2, cs: 40, level: 11, items: ["The Collector"] } });
+  const history = [imported(1, ["The Collector"], { win: false, kills: 2, deaths: 6, assists: 3, cs: 69, durationSeconds: 1091 })];
+  const profile = computeProfile([cut, record(5, ["The Collector"], { final: { kills: 5, deaths: 2, assists: 4, cs: 60, level: 15, items: [] } })], emptySettings(), T0 + 10 * HOUR, history);
+  const champ = caitlyn(profile);
+  assert.deepEqual([champ.games, champ.wins, champ.losses], [2, 1, 1]);
+  const [plain, linked] = profile.recentGames as RecentGame[];
+  assert.deepEqual([linked.result, linked.durationSeconds, linked.final.deaths, linked.final.cs, linked.csExact], ["loss", 1091, 6, 69, true]);
+  assert.equal(plain.csExact, undefined, "a recorded-only game keeps the live reading, marked as not exact");
+  // 69 exact and a reading of 60 (60-69, middle 64.5).
+  assert.equal(champ.avg.cs, 67);
+});
+
+test("ARAM: Mayhem (mode KIWI) and other code-named modes never reach the Rift stats", () => {
+  const profile = computeProfile([record(1, ["The Collector"]), record(2, ["Lich Bane"], { mode: "KIWI", modeLabel: "KIWI" })], emptySettings(), T0 + 10 * HOUR);
+  assert.equal(caitlyn(profile).games, 1);
+  assert.equal(isOffRiftMode({ mode: "CLASSIC", modeLabel: "CLASSIC" }), false);
+  assert.equal(isOffRiftMode({ mode: "SWIFTPLAY", modeLabel: "Swiftplay" }), false);
+});
+
+test("Swiftplay and normal timings are never averaged together", () => {
+  const normal = { mode: "CLASSIC", modeLabel: "CLASSIC", firstCompletedItem: { item: "The Collector", time: 1000 }, csAt10: 60 };
+  const swift = [1, 2, 3, 4].map((index) => record(index, ["The Collector"], { firstCompletedItem: { item: "The Collector", time: 400 }, csAt10: 30 }));
+  const profile = computeProfile([...swift, ...[5, 6, 7].map((index) => record(index, ["The Collector"], normal))], emptySettings(), T0 + 20 * HOUR);
+  assert.equal(caitlyn(profile).avgFirstItemTime, 400);
+  assert.equal(caitlyn(profile).avgCsAt10, 35);
+  const slow = profile.issues.find((issue) => issue.id === "slow-first-item");
+  assert.match(slow?.evidence || "", /at 16:40 on average over 3 normal games/, "fast Swiftplay items do not hide slow normal ones");
 });

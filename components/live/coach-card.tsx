@@ -67,7 +67,7 @@ export function CoachCard({ verdicts, aiLine, ask }: { verdicts: CoachVerdicts; 
       </header>
       <div className="verdict-area">
         {empty ? (
-          <p className="verdict-empty">Nothing to call yet — play your lane, the coach is watching.</p>
+          <p className="verdict-empty">Nothing to call yet. The coach is watching.</p>
         ) : (
           <>
             {verdicts.good.length > 0 && <ul className="verdict-list">{verdicts.good.map((verdict) => <VerdictLine key={verdict.id} verdict={verdict} />)}</ul>}

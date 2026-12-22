@@ -1,7 +1,7 @@
 // Claude Code runner (lib/claude-runner.ts) against a fake `claude` that answers like Claude Code 2.1's headless mode.
 // Run: node --import ./scripts/alias.mjs --experimental-transform-types --no-warnings --test tests/claude-runner.test.ts
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
@@ -62,7 +62,7 @@ test("claude: web research allows only WebSearch and WebFetch; a JSON reply in t
 
 test("claude: 'Not logged in' is a sign-in error with the hint; the status runs auth status, never a model", async () => {
   await fakeClaude("logged-out", `result("Not logged in · Please run /login", { is_error: true });`);
-  await assert.rejects(() => run(), (error: Error & { details?: string }) => /not signed in/.test(error.message) && /auth login/.test(error.details || ""));
+  await assert.rejects(() => run(), (error: Error & { details?: string }) => /not signed in/.test(error.message) && /auth login/.test(error.details || "") && (error as { problem?: string }).problem === "setup");
   resetClaudeRunner();
   const status = await claudeStatus();
   assert.equal(status.installed, true);
@@ -77,9 +77,23 @@ test("claude: a reply that does not fit the schema is asked for once more, then 
   assert.deepEqual(await run(), { answer: "fixed", items: [] });
   await fakeClaude("limit", `result("Claude AI usage limit reached|1764000000", { is_error: true });`);
   await assert.rejects(() => run(), /usage limit/);
+  await fakeClaude("limit-now", `result("You've hit your limit · resets 10pm (Europe/Oslo)", { is_error: true });`);
+  await assert.rejects(() => run(), (error: Error & { problem?: string }) => /usage limit/.test(error.message) && error.problem === "limit");
 });
 
 test("claude: signed in per auth status", async () => {
   await fakeClaude("status-ok", `result("{}");`);
   assert.equal((await claudeStatus()).signedIn, true);
+});
+
+test("claude: a copy that an app update removed is looked up again instead of failing the next call", async () => {
+  await fakeClaude("old-version", `result("{\\"answer\\":\\"old\\",\\"items\\":[]}");`);
+  assert.deepEqual(await run(), { answer: "old", items: [] });
+  const old = process.env.RIFT_LENS_CLAUDE_PATH!;
+  await fakeClaude("new-version", `result("{\\"answer\\":\\"new\\",\\"items\\":[]}");`);
+  process.env.RIFT_LENS_CLAUDE_PATH = old;
+  assert.deepEqual(await run(), { answer: "old", items: [] });
+  await rm(old);
+  process.env.RIFT_LENS_CLAUDE_PATH = path.join(folder, "new-version.mjs");
+  assert.deepEqual(await run(), { answer: "new", items: [] });
 });

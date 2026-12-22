@@ -10,6 +10,8 @@ import { profilePromptLines } from "@/lib/enemy-stats";
 import { ensureItemGroups } from "@/lib/item-groups";
 import { getItemCatalog, type ItemCatalog } from "@/lib/live-game";
 import { buildPathPacket, candidatePool, cleanRecommendedPath, lockedGroups, resolveBuys, sanitizeAdvice } from "@/lib/live-help-build";
+import { csText } from "@/lib/live-coach";
+import { refuseForeign } from "@/lib/local-request";
 import { memoryRoot } from "@/lib/memory-store";
 import { metaBuildFor, metaPromptPacket } from "@/lib/meta-builds";
 import type { LiveGameSnapshot, LiveHelpAdvice, LiveHelpEnvelope, LiveHelpMode, LiveHelpPower, LiveItem, LivePlayer, LiveRecommendation } from "@/lib/types";
@@ -91,7 +93,7 @@ function compact(snapshot: LiveGameSnapshot, userFocus: string, mode: LiveHelpMo
     },
   });
   const player = (entry: LivePlayer, enemy: boolean) => ({
-    champion: entry.champion, position: entry.position, level: entry.level, kda: kda(entry), cs: entry.cs, items: itemNames(entry.items),
+    champion: entry.champion, position: entry.position, level: entry.level, kda: kda(entry), cs: csText(entry.cs), items: itemNames(entry.items),
     threat: entry.threat, damage: entry.damageProfile, roles: entry.roles,
     spells: enemy || deep ? entry.summonerSpells : undefined, keystone: enemy || deep ? entry.keystone : undefined,
     // Enemies: estimated armor / MR / HP (Data Dragon base + growth + items; no runes or stacks).
@@ -329,6 +331,8 @@ async function generateHelp(snapshot: LiveGameSnapshot, userFocus: string, catal
 }
 
 export async function POST(request: Request) {
+  const refused = refuseForeign(request);
+  if (refused) return refused;
   let body: RequestBody;
   try { body = await request.json() as RequestBody; } catch { return NextResponse.json({ error: "Invalid HELP ME request.", details: "" }, { status: 400 }); }
   if (!body || !isSnapshot(body.snapshot)) return NextResponse.json({ error: "A live match must be connected before HELP ME can analyze it.", details: "" }, { status: 400 });

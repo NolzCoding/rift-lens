@@ -5,10 +5,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { configureItemGroups } from "@/lib/item-groups";
-import { findItem, getItemCatalog, normalizeLiveData, resetGameMemory, type ItemCatalog, type RawLiveData } from "@/lib/live-game";
+import { findItem, getItemCatalog, nextPurchaseToward, normalizeLiveData, resetGameMemory, type ItemCatalog, type RawLiveData } from "@/lib/live-game";
 import { resolveBuys } from "@/lib/live-help-build";
 import { configureChampionTraits } from "@/lib/champion-traits";
-import { buildCheck, buildCheckLine, metaBuildFor, registerResearchedBuilds, type MetaBuild } from "@/lib/meta-builds";
+import { buildCheck, buildCheckLine, metaBuildFor, registerResearchedBuilds, researchedBuilds, type MetaBuild } from "@/lib/meta-builds";
 import type { LiveGameSnapshot, PlayerBrief } from "@/lib/types";
 
 import { caitlynResearched } from "./fixtures/meta";
@@ -377,4 +377,215 @@ test("game start: a Summoner's Rift jungler (500g) gets the researched start, co
   const laner = await normalizeLiveData(raw([], 1400, 3, { level: 3 }), { soldItemIds: () => [] });
   assert.ok(!laner.recommendations.some((rec) => rec.starting));
   assert.equal(laner.recommendations[0]?.itemId, laner.buildPath.steps.find((step) => step.status === "next")?.itemId);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Players in another form. Riot renames a player whose champion takes one (Viego possessing a body, with that body's items;
+// Sylas under a stolen transformation; Neeko in disguise): two 2026-12 games flipped the build for it.
+
+/** Several polls of one game, sharing what the engine remembers about it. */
+async function polls(inputs: RawLiveData[], loadBrief: () => Promise<PlayerBrief | null> = async () => brief) {
+  resetGameMemory();
+  const snaps: LiveGameSnapshot[] = [];
+  for (const input of inputs) snaps.push(await normalizeLiveData(input, { loadBrief, soldItemIds: () => [] }));
+  return snaps;
+}
+const seat = (input: RawLiveData, champion: string) => input.allPlayers!.find((entry) => entry.championName === champion)!;
+const itemsOf = (ids: number[]) => ids.map((id) => ({ itemID: id, displayName: name(id), price: catalog.byId.get(id)?.cost || 0, count: 1 }));
+
+test("another form: the player shown as another champion for one poll keeps their own champion and build", { skip }, async () => {
+  const held = [ID.hexoptics, ID.berserkers];
+  const changed = raw(held, 700, 905);
+  changed.allPlayers![0].championName = "Shyvana";
+  const [before, during, after] = await polls([raw(held, 700, 900), changed, raw(held, 700, 910)]);
+  assert.equal(during.activePlayer.champion, "Caitlyn");
+  assert.equal(pathText(during), pathText(before));
+  assert.equal(pathText(after), pathText(before));
+  // Riot's sample is left as it was sent (the raw capture writes it).
+  assert.equal(changed.allPlayers![0].championName, "Shyvana");
+});
+
+test("another form: a possessed body's items are not the enemy's own and leave no signal behind", { skip }, async () => {
+  const magicResist = [4401]; // Force of Nature
+  const at = (time: number, possessed: boolean) => {
+    const input = raw([ID.hexoptics], 700, time);
+    seat(input, "Aatrox").items = itemsOf(magicResist);
+    const other = seat(input, "Zed");
+    other.items = itemsOf(possessed ? magicResist : [3142]);
+    if (possessed) other.championName = "Aatrox";
+    return input;
+  };
+  const snaps = await polls([at(900, false), at(905, true), at(910, false)]);
+  for (const snap of snaps) {
+    assert.deepEqual(snap.enemies.map((enemy) => enemy.champion).sort(), ["Aatrox", "Jhin", "Kha'Zix", "Soraka", "Zed"]);
+    assert.deepEqual(snap.enemies.find((enemy) => enemy.champion === "Zed")?.items.map((item) => item.id), [3142]);
+    assert.notEqual(snap.enemyProfile?.mrStack.level, "heavy", "one MR stacker is not two");
+  }
+});
+
+test("another form: a name that is no champion (Sight Ward) never replaces one, and joining mid-disguise recovers", { skip }, async () => {
+  const at = (time: number, shown: string) => { const input = raw([ID.hexoptics], 700, time); seat(input, "Soraka").championName = shown; return input; };
+  const [ward] = await polls([at(900, "Sight Ward"), at(905, "Soraka")]);
+  assert.ok(ward.enemies.length === 5);
+  const late = await polls([at(900, "Lux"), at(905, "Soraka"), at(910, "Soraka"), at(915, "Soraka"), at(920, "Lux")]);
+  assert.ok(late.at(-1)!.enemies.some((enemy) => enemy.champion === "Soraka") && !late.at(-1)!.enemies.some((enemy) => enemy.champion === "Lux"));
+});
+
+test("an item list Riot could not answer keeps the last one it did: the build does not start over for a poll", { skip }, async () => {
+  const held = [ID.hexoptics, ID.berserkers];
+  const broken = raw(held, 700, 905);
+  (broken.allPlayers![0] as { items: unknown }).items = { error: "Unable to find player" };
+  const [before, during] = await polls([raw(held, 700, 900), broken]);
+  assert.equal(pathText(during), pathText(before));
+  // Other lists in the same broken form do not fail the poll.
+  const odd = raw(held, 700, 910, { dead: true });
+  (odd.events as { Events: unknown }).Events = { error: "Unable" };
+  assert.ok((await run(odd)).deathMoment);
+});
+
+test("a pinned build survives a poll whose memory read hangs or fails", { skip }, async () => {
+  const pinned: PlayerBrief = { ...brief, pinnedBuild: ["Kraken Slayer", "Infinity Edge"] };
+  let poll = 0;
+  const [first, failed, late] = await polls([raw([], 700, 900), raw([], 700, 905), raw([], 700, 910)],
+    () => { poll += 1; return poll === 1 ? Promise.resolve(pinned) : poll === 2 ? Promise.reject(new Error("disk")) : new Promise(() => undefined); });
+  assert.equal(first.buildPath.source, "pinned");
+  assert.equal(pathText(failed), pathText(first));
+  assert.equal(pathText(late), pathText(first));
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// One shopping rule for the buy card and the death screen (nextPurchase).
+
+const ALTERNATOR = 3145, TOME = 1052, ROD = 1058, SHADOWFLAME = 4645, RUBY = 1028, MOTE = 2022, ROCKETBELT = 3152, KINDLEGEM = 3067;
+const shopFor = (target: number, items: number[], gold: number) => nextPurchaseToward(catalog.byId.get(target)!,
+  { items: items.map((id) => ({ id, name: name(id), count: 1, price: 0, description: "" })), currentGold: gold } as unknown as LiveGameSnapshot["activePlayer"], catalog)!;
+
+test("next step: gold for the whole item buys the item, not one of its pieces", { skip }, () => {
+  const step = shopFor(SHADOWFLAME, [], 5000);
+  assert.deepEqual([step.itemId, step.cost, step.affordable], [SHADOWFLAME, catalog.byId.get(SHADOWFLAME)!.cost, true]);
+});
+
+test("next step: with a full inventory a piece that uses up a held one is still bought (Alternator over an Amplifying Tome)", { skip }, () => {
+  const full = [3157, 6653, 2503, 3020, 3165, TOME];
+  const step = shopFor(SHADOWFLAME, full, 783);
+  assert.deepEqual([step.itemId, step.affordable], [ALTERNATOR, true]);
+  assert.equal(step.cost, catalog.byId.get(ALTERNATOR)!.cost - catalog.byId.get(TOME)!.cost);
+  // A piece that needs a slot of its own is not offered: save for the whole item.
+  assert.equal(shopFor(SHADOWFLAME, [...full.slice(0, 5), ALTERNATOR], 1500).itemId, SHADOWFLAME);
+  assert.ok(!catalog.byId.get(ROD) || shopFor(SHADOWFLAME, [...full.slice(0, 5), ALTERNATOR], 1500).affordable === false);
+});
+
+test("next step: priced as the shop does it, every held piece used (Kindlegem from a Ruby Crystal and a Glowing Mote)", { skip }, () => {
+  if (!catalog.byId.get(ROCKETBELT)?.from?.includes(KINDLEGEM)) return; // recipe changed on this patch
+  const gem = catalog.byId.get(KINDLEGEM)!;
+  const step = shopFor(ROCKETBELT, [ALTERNATOR, RUBY, MOTE], 193);
+  assert.deepEqual([step.itemId, step.cost, step.affordable], [KINDLEGEM, gem.cost - catalog.byId.get(RUBY)!.cost - catalog.byId.get(MOTE)!.cost, true]);
+});
+
+test("one shop: dead or alive, the first thing to buy is the same", { skip }, async () => {
+  for (const [items, gold] of [[[], 1438], [[ID.longSword], 900], [[ID.hexoptics, ID.boots], 2600], [[ID.hexoptics, ID.berserkers, ID.collector, ID.ldr, ID.rfc, 1018], 1500], [[ID.hexoptics], 200]] as Array<[number[], number]>) {
+    const alive = await run(raw(items, gold, 900));
+    const dead = await run(raw(items, gold, 900, { dead: true }));
+    const next = alive.recommendations[0]?.nextStep;
+    assert.equal(dead.recommendations[0]?.itemId, alive.recommendations[0]?.itemId);
+    if (next?.affordable) assert.deepEqual([dead.deathMoment!.buyNow[0]?.itemId, dead.deathMoment!.buyNow[0]?.cost], [next.itemId, next.cost]);
+    else assert.ok(!dead.deathMoment!.buyNow.some((buy) => buy.forItem === alive.recommendations[0]?.item), "nothing toward an item the card says to save for");
+  }
+});
+
+test("changed items count as what they came from: a used Seeker's Armguard, the player's own Muramana", { skip }, async () => {
+  assert.ok(!catalog.byId.has(2421), "Shattered Armguard is not for sale");
+  const input = raw([ID.hexoptics], 900, 900);
+  input.allPlayers![0].items!.push({ itemID: 2421, displayName: "Shattered Armguard", price: 1600, count: 1 }, { itemID: 3042, displayName: "Muramana", price: 2900, count: 1 });
+  seat(input, "Zed").items = [{ itemID: 3042, displayName: "Muramana", price: 2900, count: 1 }];
+  const snap = await run(input);
+  const mine = snap.activePlayer.items.map((item) => item.id);
+  assert.ok(mine.includes(2420) && mine.includes(3004), mine.join());
+  assert.ok(!allRecs(snap).some((rec) => rec.itemId === 3004), "Manamune is not bought again");
+  assert.equal(snap.enemies.find((enemy) => enemy.champion === "Zed")?.items[0].id, 3042, "an enemy's keeps its own (bigger) stats");
+  const zhonya = catalog.byId.get(3157)!;
+  assert.equal(shopFor(3157, [2420, ROD], 5000).cost, zhonya.baseCost);
+});
+
+test("swap: a jungle companion or a support quest item is never the thing to sell", { skip }, async () => {
+  for (const kept of [1101, 3869]) {
+    const snap = await run(raw([ID.hexoptics, ID.collector, ID.berserkers, ID.ldr, ID.ie, kept], 4000, 1900));
+    for (const rec of allRecs(snap)) {
+      assert.notEqual(rec.swapPlan?.sellItemId, kept, `${rec.item}: sell ${name(kept)}`);
+      assert.ok(!rec.trigger.includes(`sell ${name(kept)}`), rec.trigger);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Buying what the card says never changes the build (scripts/check.ts plays every researched build this way too).
+
+test("following the card: the path only gets shorter, with research and on the class defaults", { skip }, async () => {
+  for (const champion of ["Caitlyn", "Ornn", "Lux", "Zed", "Sylas"]) {
+    resetGameMemory();
+    const seen: string[] = [];
+    let held: number[] = [];
+    let gold = 1400;
+    let ahead: string[] = [];
+    let threats = "";
+    for (let step = 0; step < 60; step++) {
+      const input = raw([], gold, 100 + step * 15);
+      const me = input.allPlayers![0];
+      me.championName = champion;
+      const prices = await getItemCatalog("SWIFTPLAY");
+      me.items = held.map((id) => ({ itemID: id, displayName: name(id), price: prices.byId.get(id)!.cost, count: 1 }));
+      const snap = await normalizeLiveData(input, { soldItemIds: () => [] });
+      const now = snap.buildPath.steps.filter((entry) => entry.status !== "owned").map((entry) => entry.item);
+      const levels = JSON.stringify(Object.values(snap.enemyProfile || {}).map((signal) => (signal as { level?: string })?.level));
+      if (levels === threats) {
+        const expected: string[] = ahead.filter((item) => item !== seen.at(-1));
+        assert.deepEqual(now.slice(0, expected.length), expected, `${champion}: after ${seen.join(" > ")}`);
+      }
+      [ahead, threats] = [now, levels];
+      const next = snap.recommendations[0]?.nextStep;
+      if (!next) break;
+      gold = Math.max(gold, next.cost) - next.cost;
+      const use = (id: number) => { for (const child of prices.byId.get(id)?.from || []) { const at = held.indexOf(child); if (at >= 0) held = held.filter((_, index) => index !== at); else use(child); } };
+      use(next.itemId);
+      held.push(next.itemId);
+      seen.push(next.item);
+      assert.ok(held.length <= 6, `${champion}: overfilled by ${next.item}`);
+    }
+    assert.ok(held.length === 6, `${champion}: stopped at ${held.map(name).join(", ")}`);
+  }
+});
+
+test("heavy healing on a mage: the path's step is the finished item, and its first piece does not remove it", { skip }, async () => {
+  const mage = (items: number[]) => { const input = raw(items, 500, 900); input.allPlayers![0].championName = "Sylas"; return input; };
+  const [before, after] = await polls([mage([ROCKETBELT, 3020]), mage([ROCKETBELT, 3020, 3916])]);
+  assert.equal(before.enemyProfile?.healing.level, "heavy", "fixture premise: Soraka and Aatrox");
+  for (const snap of [before, after]) {
+    const steps = snap.buildPath.steps.filter((step) => step.status !== "owned").map((step) => step.item);
+    assert.ok(steps.includes("Morellonomicon") && !steps.includes("Oblivion Orb"), pathText(snap));
+  }
+  // Finished: Grievous Wounds does not stack, so no second anti-heal item.
+  const done = await run(mage([ROCKETBELT, 3020, 3165]));
+  assert.ok(!done.recommendations.some((rec) => /healing/i.test(rec.reason) && /Deviation|Counter-buy/.test(rec.reason)), done.recommendations.map((rec) => rec.reason).join("\n"));
+});
+
+test("meta: Banshee's Veil answers magic burst, not burst that is all physical (Zed)", { skip }, async () => {
+  const before = [...researchedBuilds()];
+  const slot = (id: string, item: string, kind: "core" | "flex" | "situational", when?: "situational") => ({ id, label: id, kind, options: [{ item: "Rabadon's Deathcap" }, { item, ...(when ? { when, condition: "vs burst" } : {}) }].slice(when ? 0 : 1) });
+  registerResearchedBuilds([{
+    champion: "Viktor", role: "MIDDLE", patch: "1.1", verified: "2026-12-22", sample: "test", sources: [], cores: [], offMeta: [], routes: [], origin: "researched", researchedOn: catalog.version, researchedAt: "2026-12-22T00:00:00.000Z",
+    slots: [slot("a", "Luden's Echo", "core"), slot("b", "Shadowflame", "core"), slot("c", "Liandry's Torment", "core"), slot("d", "Banshee's Veil", "situational", "situational")],
+  }]);
+  try {
+    const path = async (champion: string, items: string[]) => {
+      const input = raw([], 500, 900, { level: 13 });
+      input.allPlayers![0] = player("Me", "Viktor", "ORDER", "MIDDLE", [], { level: 13 });
+      input.allPlayers = input.allPlayers!.map((p) => p.riotId === "E3#EUW" ? player("E3", champion, "CHAOS", "MIDDLE", items.map((item) => findItem(catalog, item)!.id), { k: 9, d: 1, level: 16 })
+        : p.team === "CHAOS" ? player(p.riotId!.split("#")[0], "Soraka", "CHAOS", p.position!) : p);
+      const snap = await run(input);
+      assert.equal(snap.enemyProfile?.burstThreat.level, "heavy", champion);
+      return unownedSteps(snap);
+    };
+    assert.ok(!(await path("Zed", ["Youmuu's Ghostblade", "Edge of Night", "Serylda's Grudge"])).includes("Banshee's Veil"));
+    assert.ok((await path("LeBlanc", ["Luden's Echo", "Shadowflame", "Rabadon's Deathcap"])).includes("Banshee's Veil"));
+  } finally { registerResearchedBuilds(before); }
 });
